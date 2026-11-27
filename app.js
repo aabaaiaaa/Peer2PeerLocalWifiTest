@@ -4,7 +4,7 @@
 (() => {
   'use strict';
 
-  const VERSION = 'v1.3.0';
+  const VERSION = 'v1.3.1';
   const ID_PREFIX = 'p2pwt-';
 
   // ---------- URL params ----------
@@ -153,28 +153,66 @@
   //  - Metered Open Relay and freestun.net time out (tested Nov 2026, UDP + TCP).
   // So relaying needs your own TURN details (e.g. free metered.ca account) in "Custom TURN server".
   let turnServers = [];
+  // Never log what was typed into the TURN box verbatim: it may hold an API key or credential.
+  function safeUrl(u) {
+    return String(u).trim().replace(/\?.*$/, '?…').slice(0, 80);
+  }
+
+  // Metered-style credentials API: https://<app>.metered.live/api/v1/turn/credentials?apiKey=...
+  // returns [{urls, username, credential}, ...]. Fetched once per page load.
+  async function fetchTurnApi(url) {
+    try {
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), 5000);
+      const r = await fetch(url, { signal: ctl.signal, cache: 'no-store' });
+      clearTimeout(timer);
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const j = await r.json();
+      const list = (Array.isArray(j) ? j : j.iceServers || []).filter((s) => s && s.urls);
+      log(`TURN: fetched ${list.length} server entr${list.length === 1 ? 'y' : 'ies'} from the credentials API (${safeUrl(url)})`);
+      return list;
+    } catch (e) {
+      log(`TURN: credentials API request failed (${safeUrl(url)}): ${fmt(e)}`, 'error');
+      return [];
+    }
+  }
+
   async function buildTurn() {
     if (!customTurn) return [];
+    const typed = [].concat(customTurn.urls).map((u) => String(u).trim()).filter(Boolean);
+    // Either turn:/turns: URLs with the username/credential from the box, or a credentials API URL.
+    let entries = [];
+    for (const u of typed) {
+      if (/^https:\/\/|^http:\/\/localhost[:/]/i.test(u)) entries = entries.concat(await fetchTurnApi(u));
+      else entries.push({ urls: u, username: customTurn.username, credential: customTurn.credential });
+    }
     // Keep TURN usage small: one URL per transport (UDP, TCP, TLS), because every URL makes the
     // browser open its own relay allocation. For turn: URLs, swap the hostname for its IP from
     // Google DNS-over-HTTPS in case local DNS (e.g. a VPN's DNS proxy) cannot resolve it.
     const picked = {};
-    const all = [].concat(customTurn.urls);
-    for (const u of all) {
-      const m = String(u).trim().match(/^(turns?):([^:?]+)(:\d+)?(\?.*)?$/i);
-      if (!m) { log(`ignoring TURN URL that cannot be parsed: ${u}`, 'warn'); continue; }
-      const kind = m[1].toLowerCase() === 'turns' ? 'tls' : /transport=tcp/i.test(m[4] || '') ? 'tcp' : 'udp';
-      if (picked[kind]) continue;
-      let url = String(u).trim();
-      if (kind !== 'tls' && !/^[\d.]+$/.test(m[2])) {
-        const ips = await dohResolve(m[2]);
-        if (ips.length) url = `${m[1]}:${ips[0]}${m[3] || ''}${m[4] || ''}`;
+    let total = 0;
+    for (const e of entries) {
+      for (const u of [].concat(e.urls)) {
+        const m = String(u).trim().match(/^(turns?):([^:?]+)(:\d+)?(\?.*)?$/i);
+        if (!m) {
+          if (!/^stuns?:/i.test(String(u))) log(`ignoring TURN entry that is not a turn:/turns: URL: ${safeUrl(u)}`, 'warn');
+          continue;
+        }
+        total++;
+        const kind = m[1].toLowerCase() === 'turns' ? 'tls' : /transport=tcp/i.test(m[4] || '') ? 'tcp' : 'udp';
+        if (picked[kind]) continue;
+        let url = String(u).trim();
+        if (kind !== 'tls' && !/^[\d.]+$/.test(m[2])) {
+          const ips = await dohResolve(m[2]);
+          if (ips.length) url = `${m[1]}:${ips[0]}${m[3] || ''}${m[4] || ''}`;
+        }
+        picked[kind] = { urls: [url], username: e.username, credential: e.credential };
       }
-      picked[kind] = url;
     }
-    const urls = ['udp', 'tcp', 'tls'].map((x) => picked[x]).filter(Boolean);
-    if (all.length > urls.length) log(`TURN: using ${urls.length} URL(s), one per transport; skipped ${all.length - urls.length} to save relay traffic`);
-    return urls.length ? [{ urls, username: customTurn.username, credential: customTurn.credential }] : [];
+    const servers = ['udp', 'tcp', 'tls'].map((x) => picked[x]).filter(Boolean);
+    if (total > servers.length) log(`TURN: using ${servers.length} URL(s), one per transport; skipped ${total - servers.length} to save relay traffic`);
+    if (!servers.length) log('TURN: details are set but contain no usable turn:/turns: URL (or the credentials API failed)', 'error');
+    return servers;
   }
 
   const dohCache = {};
@@ -434,7 +472,9 @@
     if (warpL || warpR) {
       items.push(`<b>${warpL ? 'This' : 'The other'} device goes out through Cloudflare WARP (VPN)</b>: its public address is a Cloudflare one. Traffic can't come back in through WARP, so the public-address route won't work; only the direct LAN route (if WARP allows local traffic) or a TURN relay can.`);
     }
-    if ((mode === 'relay' || mode === 'auto') && !turnServers.length) {
+    if ((mode === 'relay' || mode === 'auto') && customTurn && !turnServers.length) {
+      items.push('TURN details are set but none are usable. The box needs turn:/turns: URLs with username and credential, or the Metered credentials API URL. The log says what failed.');
+    } else if ((mode === 'relay' || mode === 'auto') && !turnServers.length) {
       items.push(`No TURN relay configured${mode === 'relay' ? ', so Relay mode cannot connect' : ''}. Free public relays no longer work; add your own under "Custom TURN server".`);
     }
     const vpnish = localHosts.filter((c) => /private-10|private-172|cgnat/.test(classifyAddr(c.address)));
@@ -643,7 +683,8 @@
       return;
     }
     turnServers = await buildTurn();
-    if (mode === 'relay' && !turnServers.length) {
+    renderDiagnosis();
+    if (mode === 'relay' && !turnServers.length && !customTurn) {
       log('Relay mode needs a TURN server: open "Custom TURN server" and add one (there is no working free public relay). This attempt cannot connect.', 'error');
     }
     log(`ice config: ${fmt(redactConfig(iceConfig()))}`);

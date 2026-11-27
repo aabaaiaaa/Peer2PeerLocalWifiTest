@@ -45,6 +45,31 @@ names can't be resolved on the network.
 details. They are stored in localStorage and can optionally be passed in the
 QR link's `#` part, which is never sent to a server.
 
+## Traffic and TURN quota
+
+Relay traffic counts toward the TURN account's monthly limit, so the page
+tracks and minimises it:
+
+- **Live counters**: data sent/received (estimated on the wire, including
+  encryption, acks, headers and keep-alives), the current rate, and whether the
+  route uses a relay. Each device also keeps a running "relay this month" total
+  (stored locally on that device). A traffic summary is logged every minute and
+  on disconnect.
+- **Minimising**: compact messages, no background pings, a minimum ball
+  crossing time of 250ms, and a **Pause rally** button. The rally also pauses
+  automatically when the page is hidden and after 3 minutes. After 10 minutes
+  paused, or on **Disconnect** or closing the page, the connection closes
+  (which releases the relay). Logs are gzipped before being sent between
+  devices. Only one TURN URL per transport is used.
+- Measured on a direct LAN route: about 480 B/s each way while rallying, and
+  about 120 B/s while paused (Chrome's connection keep-alive checks). Over a
+  relay the ball is slower because RTT is higher, so traffic is lower.
+
+TURN details are stored only on the device (browser storage). When they arrive
+through the QR link's `#` part, the page saves them and removes them from the
+address bar. Logs show only the first 4 characters of the username and never
+the credential. Never commit the details or paste them into a chat.
+
 ## Suggested test matrix (same home wifi)
 
 1. Laptop (VPN **on**) ↔ phone: Auto, Local only, STUN only, Relay only

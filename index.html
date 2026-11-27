@@ -44,6 +44,10 @@
     <section id="game-view" class="card hidden">
       <canvas id="court" width="360" height="480"></canvas>
       <div id="stats" class="stats"></div>
+      <div class="row">
+        <button id="pause" type="button">Pause rally</button>
+        <button id="disconnect" type="button">Disconnect</button>
+      </div>
       <label class="small">Slow-motion factor <span id="k-val"></span>
         <input id="k" type="range" min="10" max="400" step="10" value="100">
       </label>
@@ -61,6 +65,7 @@
         <input id="turn-urls" placeholder="turn:example.com:3478 (comma separated)">
         <input id="turn-user" placeholder="username">
         <input id="turn-cred" placeholder="credential" type="password">
+        <p class="small">Stored only on this device (browser storage). Never paste them into a chat or commit them.</p>
         <label class="small check"><input type="checkbox" id="turn-in-link"> Include TURN details in the QR link (in the # part, never sent to a server)</label>
         <button id="turn-save" type="button">Save &amp; restart</button>
       </details>

@@ -4,7 +4,7 @@
 (() => {
   'use strict';
 
-  const VERSION = 'v1.2.1';
+  const VERSION = 'v1.3.0';
   const ID_PREFIX = 'p2pwt-';
 
   // ---------- URL params ----------
@@ -155,18 +155,26 @@
   let turnServers = [];
   async function buildTurn() {
     if (!customTurn) return [];
-    const srv = { ...customTurn, urls: [].concat(customTurn.urls) };
-    // Local DNS (e.g. a VPN's DNS proxy) may not resolve the TURN hostname. Resolve it via
-    // Google DNS-over-HTTPS too and add raw-IP URLs (fine for turn:, which has no TLS cert check).
-    const extra = [];
-    for (const u of srv.urls) {
-      const m = u.match(/^(turns?):([^:?]+)(:\d+)?(\?.*)?$/);
-      if (!m || /^[\d.]+$/.test(m[2]) || m[1] === 'turns') continue;
-      const ips = await dohResolve(m[2]);
-      ips.slice(0, 1).forEach((ip) => extra.push(`${m[1]}:${ip}${m[3] || ''}${m[4] || ''}`));
+    // Keep TURN usage small: one URL per transport (UDP, TCP, TLS), because every URL makes the
+    // browser open its own relay allocation. For turn: URLs, swap the hostname for its IP from
+    // Google DNS-over-HTTPS in case local DNS (e.g. a VPN's DNS proxy) cannot resolve it.
+    const picked = {};
+    const all = [].concat(customTurn.urls);
+    for (const u of all) {
+      const m = String(u).trim().match(/^(turns?):([^:?]+)(:\d+)?(\?.*)?$/i);
+      if (!m) { log(`ignoring TURN URL that cannot be parsed: ${u}`, 'warn'); continue; }
+      const kind = m[1].toLowerCase() === 'turns' ? 'tls' : /transport=tcp/i.test(m[4] || '') ? 'tcp' : 'udp';
+      if (picked[kind]) continue;
+      let url = String(u).trim();
+      if (kind !== 'tls' && !/^[\d.]+$/.test(m[2])) {
+        const ips = await dohResolve(m[2]);
+        if (ips.length) url = `${m[1]}:${ips[0]}${m[3] || ''}${m[4] || ''}`;
+      }
+      picked[kind] = url;
     }
-    srv.urls = srv.urls.concat(extra.filter((u) => !srv.urls.includes(u)));
-    return [srv];
+    const urls = ['udp', 'tcp', 'tls'].map((x) => picked[x]).filter(Boolean);
+    if (all.length > urls.length) log(`TURN: using ${urls.length} URL(s), one per transport; skipped ${all.length - urls.length} to save relay traffic`);
+    return urls.length ? [{ urls, username: customTurn.username, credential: customTurn.credential }] : [];
   }
 
   const dohCache = {};
@@ -196,6 +204,12 @@
     try {
       const h = hashParams.get('turn');
       if (h) t = JSON.parse(atob(h));
+      if (t) {
+        // remember on this device, then drop the details from the address bar so they are
+        // not copied or shared along with the URL by accident
+        try { localStorage.setItem('p2pwt-turn', JSON.stringify(t)); } catch (e) { /* storage blocked */ }
+        history.replaceState(null, '', location.pathname + location.search);
+      }
     } catch (e) {
       log('could not parse TURN details from link', 'warn');
     }
@@ -224,7 +238,7 @@
   function redactConfig(cfg) {
     return {
       ...cfg,
-      iceServers: (cfg.iceServers || []).map((s) => ({ urls: s.urls, ...(s.username ? { username: s.username, credential: '***' } : {}) })),
+      iceServers: (cfg.iceServers || []).map((s) => ({ urls: s.urls, ...(s.username ? { username: String(s.username).slice(0, 4) + '…', credential: '***' } : {}) })),
     };
   }
 
@@ -830,6 +844,11 @@
     }
 
     clearTimeout(connectTimer);
+    const attemptStart = performance.now();
+    const countdown = setInterval(() => {
+      if (c.open || diag.failed || conn !== c) { clearInterval(countdown); return; }
+      setStatus(`trying routes… ${Math.round((performance.now() - attemptStart) / 1000)}s of 30s`, 'warn');
+    }, 1000);
     connectTimer = setTimeout(() => {
       if (!c.open) {
         diag.failed = true;
@@ -848,6 +867,7 @@
       log('data connection closed', 'warn');
       if (conn === c) {
         setStatus('disconnected', 'bad');
+        stopTraffic('connection closed');
         stopGame();
       }
     });
@@ -876,10 +896,32 @@
     send({ t: 'hello', ver: VERSION, role, mode, reveal, ua: navigator.userAgent, net: netInfo() });
     setTimeout(() => dumpStats(c.peerConnection, 'connected'), 500);
     startGame();
+    startTraffic();
   }
 
+  // Compact array messages keep the per-message payload small (it all counts on a TURN relay).
+  const MSG = { HIT: 1, PING: 2, PONG: 3, PAUSE: 4 };
   const remoteLogParts = [];
   function onData(m) {
+    if (Array.isArray(m)) {
+      switch (m[0]) {
+        case MSG.HIT:
+          onHit({ rally: m[1], seq: m[2], ack: m[3] < 0 ? null : m[3], hold: m[4], from: m[5] / 1000, to: m[6] / 1000 });
+          return;
+        case MSG.PING:
+          send([MSG.PONG, m[1], m[2]]);
+          return;
+        case MSG.PONG:
+          addRtt(performance.now() - m[2], 'ping');
+          return;
+        case MSG.PAUSE:
+          setPaused(!!m[1], m[2] || '', true);
+          return;
+        default:
+          log(`unknown message ${fmt(m)}`, 'warn');
+          return;
+      }
+    }
     if (!m || typeof m !== 'object') return;
     switch (m.t) {
       case 'hello':
@@ -888,35 +930,147 @@
         if (m.ver !== VERSION) log(`VERSION MISMATCH: other device is ${m.ver}, this is ${VERSION}`, 'warn');
         renderDiagnosis();
         break;
-      case 'ping':
-        send({ t: 'pong', id: m.id, ts: m.ts });
+      case 'logs-req':
+        sendLogs();
         break;
-      case 'pong':
-        addRtt(performance.now() - m.ts, 'ping');
-        break;
-      case 'hit':
-        onHit(m);
-        break;
-      case 'logs-req': {
-        const text = fullLogText().split('\n\n===== P2P')[0]; // only own logs
-        const size = 12000;
-        const total = Math.ceil(text.length / size);
-        for (let i = 0; i < total; i++) send({ t: 'logs', part: i, total, text: text.slice(i * size, (i + 1) * size) });
-        log(`sent my logs to other device (${total} part(s))`);
-        break;
-      }
       case 'logs':
-        remoteLogParts[m.part] = m.text;
-        if (remoteLogParts.filter((x) => x != null).length === m.total) {
-          remoteLogText = remoteLogParts.slice(0, m.total).join('');
-          remoteLogParts.length = 0;
-          log(`received other device's logs (${remoteLogText.length} chars) — they are included when you press Copy logs`);
-          $('pull-logs').textContent = 'Got other logs ✓ (refresh)';
-        }
+        receiveLogPart(m);
         break;
       default:
         log(`unknown message ${fmt(m)}`, 'warn');
     }
+  }
+
+  // Logs are gzipped before sending (typically ~10x smaller), then base64'd for the JSON channel.
+  async function gzipB64(text) {
+    if (typeof CompressionStream === 'undefined') return null;
+    const stream = new Blob([text]).stream().pipeThrough(new CompressionStream('gzip'));
+    const buf = new Uint8Array(await new Response(stream).arrayBuffer());
+    let bin = '';
+    for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
+    return btoa(bin);
+  }
+  async function gunzipB64(b64) {
+    const bin = atob(b64);
+    const buf = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) buf[i] = bin.charCodeAt(i);
+    const stream = new Blob([buf]).stream().pipeThrough(new DecompressionStream('gzip'));
+    return new Response(stream).text();
+  }
+  async function sendLogs() {
+    const text = fullLogText().split('\n\n===== P2P')[0]; // only own logs
+    let payload = text;
+    let gz = false;
+    try {
+      const z = await gzipB64(text);
+      if (z && z.length < text.length) { payload = z; gz = true; }
+    } catch (e) {
+      log(`could not compress logs, sending as text: ${fmt(e)}`, 'warn');
+    }
+    const size = 12000;
+    const total = Math.ceil(payload.length / size);
+    for (let i = 0; i < total; i++) send({ t: 'logs', part: i, total, gz, text: payload.slice(i * size, (i + 1) * size) });
+    log(`sent my logs to other device: ${text.length} chars${gz ? `, gzipped to ${payload.length}` : ''}, ${total} part(s)`);
+  }
+  async function receiveLogPart(m) {
+    remoteLogParts[m.part] = m.text;
+    if (remoteLogParts.filter((x) => x != null).length !== m.total) return;
+    const joined = remoteLogParts.slice(0, m.total).join('');
+    remoteLogParts.length = 0;
+    try {
+      remoteLogText = m.gz ? await gunzipB64(joined) : joined;
+    } catch (e) {
+      log(`could not unpack the other device's logs: ${fmt(e)}`, 'error');
+      return;
+    }
+    log(`received other device's logs (${remoteLogText.length} chars, ${joined.length} over the link) — included when you press Copy logs`);
+    $('pull-logs').textContent = 'Got other logs ✓ (refresh)';
+  }
+
+  // ---------- Traffic accounting ----------
+  // Polls getStats (local only, sends nothing). App bytes = data channel payload. Wire bytes =
+  // everything on the route incl. encryption/SCTP acks, plus estimated IP/UDP headers and ICE
+  // keep-alive checks. When the route uses a relay, that is what counts towards the TURN quota.
+  const traffic = { appUp: 0, appDown: 0, wireUp: 0, wireDown: 0, rateUp: 0, rateDown: 0, relay: false, sessionRelay: 0, monthRelay: 0, lastAt: 0, lastLogAt: 0, timer: null };
+  function monthKey() {
+    const d = new Date();
+    return `p2pwt-relay-${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+  }
+  try { traffic.monthRelay = +localStorage.getItem(monthKey()) || 0; } catch (e) { /* storage blocked */ }
+  function fmtBytes(n) {
+    if (!isFinite(n)) return '-';
+    if (n < 1024) return `${Math.round(n)} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / 1024 / 1024).toFixed(2)} MB`;
+  }
+  async function pollTraffic() {
+    const pc = conn && conn.peerConnection;
+    if (!pc) return;
+    let stats;
+    try { stats = await pc.getStats(); } catch (e) { return; }
+    const byId = {};
+    let selId = null;
+    let appUp = 0, appDown = 0, bytesUp = 0, bytesDown = 0, pktUp = 0, pktDown = 0;
+    let stunUp = 0, stunDown = 0, tPktUp = 0, tPktDown = 0;
+    stats.forEach((r) => {
+      byId[r.id] = r;
+      if (r.type === 'transport') {
+        if (r.selectedCandidatePairId) selId = r.selectedCandidatePairId;
+        tPktUp += r.packetsSent || 0;
+        tPktDown += r.packetsReceived || 0;
+      }
+      if (r.type === 'data-channel') { appUp += r.bytesSent || 0; appDown += r.bytesReceived || 0; }
+      if (r.type === 'candidate-pair') {
+        bytesUp += r.bytesSent || 0;
+        bytesDown += r.bytesReceived || 0;
+        pktUp += r.packetsSent || 0;
+        pktDown += r.packetsReceived || 0;
+        stunUp += (r.requestsSent || 0) + (r.responsesSent || 0);
+        stunDown += (r.requestsReceived || 0) + (r.responsesReceived || 0);
+      }
+    });
+    const sel = selId && byId[selId];
+    const lt = sel && byId[sel.localCandidateId] && byId[sel.localCandidateId].candidateType;
+    const rt = sel && byId[sel.remoteCandidateId] && byId[sel.remoteCandidateId].candidateType;
+    traffic.relay = lt === 'relay' || rt === 'relay';
+    const oh = traffic.relay ? 36 : 28; // IPv4+UDP headers (+ TURN ChannelData header)
+    const STUN = 120; // approx bytes per ICE check incl. headers
+    const wireUp = bytesUp + Math.max(pktUp, tPktUp) * oh + stunUp * STUN;
+    const wireDown = bytesDown + Math.max(pktDown, tPktDown) * oh + stunDown * STUN;
+    const now = performance.now();
+    if (traffic.lastAt) {
+      const dt = (now - traffic.lastAt) / 1000;
+      const dUp = Math.max(0, wireUp - traffic.wireUp);
+      const dDown = Math.max(0, wireDown - traffic.wireDown);
+      traffic.rateUp = dUp / dt;
+      traffic.rateDown = dDown / dt;
+      if (traffic.relay) {
+        traffic.sessionRelay += dUp + dDown;
+        traffic.monthRelay += dUp + dDown;
+        try { localStorage.setItem(monthKey(), String(Math.round(traffic.monthRelay))); } catch (e) { /* ignore */ }
+      }
+    }
+    Object.assign(traffic, { appUp, appDown, wireUp, wireDown, lastAt: now });
+    if (!traffic.lastLogAt || now - traffic.lastLogAt > 60000) {
+      traffic.lastLogAt = now;
+      logTraffic('periodic');
+    }
+  }
+  function logTraffic(why) {
+    log(`traffic (${why}): app ↑${fmtBytes(traffic.appUp)} ↓${fmtBytes(traffic.appDown)}, wire≈ ↑${fmtBytes(traffic.wireUp)} ↓${fmtBytes(traffic.wireDown)}, ` +
+      `rate ↑${fmtBytes(traffic.rateUp)}/s ↓${fmtBytes(traffic.rateDown)}/s, relay=${traffic.relay ? 'YES' : 'no'}, ` +
+      `relay this session≈${fmtBytes(traffic.sessionRelay)}, relay this month (this device)≈${fmtBytes(traffic.monthRelay)}${g.paused ? ', rally paused' : ''}`);
+  }
+  function startTraffic() {
+    clearInterval(traffic.timer);
+    traffic.timer = setInterval(pollTraffic, 2000);
+    pollTraffic();
+  }
+  function stopTraffic(why) {
+    if (!traffic.timer) return;
+    clearInterval(traffic.timer);
+    traffic.timer = null;
+    logTraffic(why);
   }
 
   // ---------- RTT stats ----------
@@ -942,6 +1096,9 @@
       `jitter: ${f(rtt.jitter)}`,
       `rally hits: ${rtt.hits}`,
       `max real rally: ${rtt.srtt ? (1000 / rtt.srtt).toFixed(0) + ' hits/s' : '-'}`,
+      `data≈ ↑${fmtBytes(traffic.wireUp)} ↓${fmtBytes(traffic.wireDown)}`,
+      `rate ↑${fmtBytes(traffic.rateUp)}/s ↓${fmtBytes(traffic.rateDown)}/s`,
+      `<span style="grid-column:1/-1">relay: ${traffic.relay ? 'YES (counts toward TURN quota)' : 'no'} · this session ≈ ${fmtBytes(traffic.sessionRelay)} · this month on this device ≈ ${fmtBytes(traffic.monthRelay)}</span>`,
       `<span style="grid-column:1/-1">route: ${route || '…'}</span>`,
     ].map((s) => (s.startsWith('<span') ? s : `<span>${s}</span>`)).join('');
   }
@@ -979,6 +1136,10 @@
     trail: [],
     waitingSince: 0,
     rally: 0,
+    paused: false,
+    pauseReason: '',
+    held: null,
+    rallyStartedAt: 0,
     logHits: 6, // log the first few hits each rally
     lastRecvAt: 0,
     phaseTimer: null,
@@ -987,9 +1148,12 @@
     rafId: null,
   };
 
+  const RALLY_LIMIT_MS = 3 * 60 * 1000; // auto-pause after 3 minutes so a forgotten tab can't burn TURN quota
+  const PAUSED_DISCONNECT_MS = 10 * 60 * 1000; // even paused, ICE keep-alives cost ~120 B/s, so hang up after 10 min
+
   function crossingMs() {
     const oneWay = (rtt.srtt != null ? rtt.srtt : 50) / 2;
-    return Math.max(150, Math.min(4000, oneWay * k));
+    return Math.max(250, Math.min(4000, oneWay * k));
   }
 
   function fitCanvas() {
@@ -999,40 +1163,107 @@
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   }
 
+  function pingBurst(n) {
+    // RTT is measured by the rally itself; pings only bootstrap it (no background pings).
+    let i = 0;
+    const iv = setInterval(() => {
+      send([MSG.PING, i, Math.round(performance.now() * 10) / 10]);
+      if (++i >= n) clearInterval(iv);
+    }, 60);
+  }
+
   function startGame() {
     fitCanvas();
     g.running = true;
+    g.paused = false;
     g.phase = role === 'host' ? 'serving' : 'waiting';
     g.waitingSince = performance.now();
-    // quick pings to measure latency before the first serve, then 1/sec
-    let n = 0;
-    const burst = setInterval(() => {
-      send({ t: 'ping', id: n, ts: performance.now() });
-      if (++n >= 5) clearInterval(burst);
-    }, 60);
-    clearInterval(g.pingTimer);
-    g.pingTimer = setInterval(() => send({ t: 'ping', id: Date.now(), ts: performance.now() }), 1000);
-    if (role === 'host') setTimeout(() => { if (g.running) hit(null, 0); }, 800);
+    g.rallyStartedAt = performance.now();
+    pingBurst(5);
+    if (role === 'host') setTimeout(() => { if (g.running && !g.paused) hit(null, 0); }, 800);
     clearInterval(g.watchdogTimer);
     g.watchdogTimer = setInterval(watchdog, 1000);
     cancelAnimationFrame(g.rafId);
     g.rafId = requestAnimationFrame(frame);
+    updatePauseUi();
   }
   function stopGame() {
     g.running = false;
-    clearInterval(g.pingTimer);
     clearInterval(g.watchdogTimer);
     clearTimeout(g.phaseTimer);
+    updatePauseUi();
   }
+
+  function setPaused(p, reason, fromRemote = false) {
+    if (!g.running || g.paused === p) return;
+    g.paused = p;
+    g.pauseReason = p ? reason : '';
+    g.pausedAt = performance.now();
+    log(`rally ${p ? 'PAUSED' : 'resumed'}${reason ? ` (${reason})` : ''}${fromRemote ? ' by the other device' : ''}`);
+    if (!fromRemote) send([MSG.PAUSE, p ? 1 : 0, reason || '']);
+    if (!p) {
+      g.rallyStartedAt = performance.now();
+      g.waitingSince = performance.now();
+      pingBurst(2);
+      if (g.phase === 'held' && g.held) {
+        const h = g.held;
+        g.held = null;
+        hit(h.ack, h.holdBase + (performance.now() - h.since));
+      } else if (role === 'host' && g.phase === 'serving') {
+        hit(null, 0);
+      }
+    }
+    updatePauseUi();
+  }
+  function updatePauseUi() {
+    const b = $('pause');
+    b.textContent = g.paused ? 'Resume rally' : 'Pause rally';
+    b.disabled = !g.running;
+    $('disconnect').disabled = !(conn && conn.open);
+  }
+  $('pause').addEventListener('click', () => setPaused(!g.paused, g.paused ? '' : 'paused by user'));
+  $('disconnect').addEventListener('click', () => disconnect('disconnected by user'));
+  document.addEventListener('visibilitychange', () => {
+    if (!g.running) return;
+    if (document.visibilityState === 'hidden' && !g.paused) {
+      g.autoPausedHidden = true;
+      setPaused(true, 'page hidden');
+    } else if (document.visibilityState === 'visible' && g.autoPausedHidden && g.paused && g.pauseReason === 'page hidden') {
+      g.autoPausedHidden = false;
+      setPaused(false, '');
+    }
+  });
+
+  function disconnect(why) {
+    log(`${why}: closing the connection (frees any relay allocation)`);
+    stopTraffic(why);
+    stopGame();
+    try { if (conn) conn.close(); } catch (e) { /* ignore */ }
+    try { if (peer) peer.destroy(); } catch (e) { /* ignore */ }
+    setStatus('disconnected', 'bad');
+    updatePauseUi();
+  }
+  window.addEventListener('pagehide', () => {
+    if (conn && conn.open) {
+      try { conn.close(); } catch (e) { /* ignore */ }
+    }
+    try { if (peer) peer.destroy(); } catch (e) { /* ignore */ }
+  });
 
   // Game logic runs on timers, not requestAnimationFrame: phones pause/throttle rAF when the
   // page is not in front, which used to stall the rally. rAF is only used for drawing.
   function hit(ackSeq, hold) {
+    if (g.paused) {
+      // keep the ball on my paddle; nothing is sent while paused
+      g.phase = 'held';
+      g.held = { ack: ackSeq, holdBase: hold || 0, since: performance.now() };
+      return;
+    }
     const seq = ++g.seq;
     const to = 0.1 + Math.random() * 0.8;
     const from = g.ball.x;
     g.sent[seq] = performance.now();
-    send({ t: 'hit', rally: g.rally, seq, ack: ackSeq, hold, from, to });
+    send([MSG.HIT, g.rally, seq, ackSeq == null ? -1 : ackSeq, Math.round(hold || 0), Math.round(from * 1000), Math.round(to * 1000)]);
     if (g.logHits > 0) { g.logHits--; log(`rally ${g.rally}: sent hit #${seq} (ack #${ackSeq ?? '-'}, held ${Math.round(hold || 0)}ms)`); }
     g.phase = 'outgoing';
     const dur = crossingMs();
@@ -1095,7 +1326,16 @@
 
   // host watchdog: re-serve (new rally id) if the ball never comes back
   function watchdog() {
-    if (role !== 'host' || !g.running || g.phase !== 'waiting') return;
+    if (!g.running) return;
+    if (g.paused) {
+      if (performance.now() - g.pausedAt > PAUSED_DISCONNECT_MS) disconnect('paused for 10 minutes');
+      return;
+    }
+    if (performance.now() - g.rallyStartedAt > RALLY_LIMIT_MS) {
+      setPaused(true, '3 minute limit, tap Resume');
+      return;
+    }
+    if (role !== 'host' || g.phase !== 'waiting') return;
     const waited = performance.now() - g.waitingSince;
     if (waited > 6000) {
       log(`ball did not come back within ${Math.round(waited)}ms — re-serving. state: rally=${g.rally} lastSent=#${g.seq} ` +
@@ -1170,6 +1410,16 @@
     ctx.beginPath();
     ctx.arc(g.ball.x * W, g.ball.y, BALL_R, 0, Math.PI * 2);
     ctx.fill();
+    if (g.paused || !g.running) {
+      ctx.fillStyle = 'rgba(0,0,0,0.5)';
+      ctx.fillRect(0, H / 2 - 40, W, 80);
+      ctx.fillStyle = '#f8fafc';
+      ctx.textAlign = 'center';
+      ctx.font = 'bold 20px system-ui, sans-serif';
+      ctx.fillText(g.running ? 'PAUSED' : 'DISCONNECTED', W / 2, H / 2 - 6);
+      ctx.font = '12px system-ui, sans-serif';
+      ctx.fillText(g.running ? `${g.pauseReason || ''} · no rally data being sent` : 'no data being sent', W / 2, H / 2 + 18);
+    }
   }
 
   start();

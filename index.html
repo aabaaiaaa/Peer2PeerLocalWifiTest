@@ -4,7 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>P2P Wifi Ping Pong</title>
-  <link rel="stylesheet" href="style.css">
+  <!-- GitHub Pages caches files for 10 min; load our own files with a unique URL so phones always get the latest. -->
+  <script>
+    document.write('<link rel="stylesheet" href="style.css?t=' + Date.now() + '">');
+  </script>
 </head>
 <body>
   <header>
@@ -79,6 +82,12 @@
 
   <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js"></script>
-  <script src="app.js"></script>
+  <script>
+    (function () {
+      var s = document.createElement('script');
+      s.src = 'app.js?t=' + Date.now();
+      document.body.appendChild(s);
+    })();
+  </script>
 </body>
 </html>

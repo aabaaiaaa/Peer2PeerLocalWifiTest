@@ -4,7 +4,7 @@
 (() => {
   'use strict';
 
-  const VERSION = 'v1.3.5';
+  const VERSION = 'v1.3.6';
   const ID_PREFIX = 'p2pwt-';
 
   // ---------- URL params ----------
@@ -474,38 +474,39 @@
     if (R.length) {
       items.push(`Other device offered ${R.length} route(s): host=${count(R, 'host')} srflx(public)=${count(R, 'srflx')} relay=${count(R, 'relay')}`);
     }
+    const hints = []; // troubleshooting hints: shown only while not connected
     const localHosts = L.filter((c) => c.type === 'host');
     const remoteHosts = R.filter((c) => c.type === 'host');
     if (localHosts.length && localHosts.every((c) => classifyAddr(c.address) === 'mdns-hidden')) {
-      items.push('This device hides its local IP behind a random ".local" name (normal for Chrome). If the other device cannot resolve it, the direct LAN route fails. Try ticking "Reveal real local IPs" on both devices.');
+      hints.push('This device hides its local IP behind a random ".local" name (normal for Chrome). If the other device cannot resolve it, the direct LAN route fails. Try ticking "Reveal real local IPs" on both devices.');
     }
     if (remoteHosts.length && remoteHosts.every((c) => classifyAddr(c.address) === 'mdns-hidden')) {
-      items.push('The other device hides its local IP behind ".local" names, so this device has to resolve them over the wifi (mDNS). If the direct route fails, tick "Reveal real local IPs" on the OTHER device so its real IP is sent instead.');
+      hints.push('The other device hides its local IP behind ".local" names, so this device has to resolve them over the wifi (mDNS). If the direct route fails, tick "Reveal real local IPs" on the OTHER device so its real IP is sent instead.');
     }
     const warpL = L.some((c) => c.type === 'srflx' && isCloudflareWarp(c.address));
     const warpR = R.some((c) => c.type === 'srflx' && isCloudflareWarp(c.address));
     if (warpL || warpR) {
-      items.push(`<b>${warpL ? 'This' : 'The other'} device goes out through Cloudflare WARP (VPN)</b>: its public address is a Cloudflare one. Traffic can't come back in through WARP, so the public-address route won't work; only the direct LAN route (if WARP allows local traffic) or a TURN relay can.`);
+      hints.push(`<b>${warpL ? 'This' : 'The other'} device goes out through Cloudflare WARP (VPN)</b>: its public address is a Cloudflare one. Traffic can't come back in through WARP, so the public-address route won't work; only the direct LAN route (if WARP allows local traffic) or a TURN relay can.`);
     }
     if ((mode === 'relay' || mode === 'auto') && customTurn && !turnServers.length) {
       items.push('TURN details are set but none are usable. The box needs turn:/turns: URLs with username and credential, or the Metered credentials API URL. The log says what failed.');
     } else if ((mode === 'relay' || mode === 'auto') && !turnServers.length && !diag.selected) {
       // only worth saying when not connected: the other device's relay may be enough
-      items.push(mode === 'relay'
+      hints.push(mode === 'relay'
         ? 'No TURN relay configured on this device, so Relay mode cannot connect (it needs a relay on this device). Add one under "Custom TURN server", or use Auto.'
         : 'No TURN relay configured on this device. That is fine if the other device has one; otherwise add your own under "Custom TURN server" (free public relays no longer work).');
     }
     const vpnish = localHosts.filter((c) => /private-10|private-172|cgnat/.test(classifyAddr(c.address)));
     if (vpnish.length) {
-      items.push(`This device has address(es) in ${[...new Set(vpnish.map((c) => maskAddr(c.address)))].join(', ')}. On a laptop these are often a VPN or virtual adapter rather than the wifi.`);
+      hints.push(`This device has address(es) in ${[...new Set(vpnish.map((c) => maskAddr(c.address)))].join(', ')}. On a laptop these are often a VPN or virtual adapter rather than the wifi.`);
     }
     if ((mode === 'auto' || mode === 'stun') && L.length && (diag.iceGatheringDone || diag.failed) && !count(L, 'srflx')) {
-      items.push('No public (srflx) address found: STUN got no answer. Outbound UDP may be blocked (VPN/firewall).');
+      hints.push('No public (srflx) address found: STUN got no answer. Outbound UDP may be blocked (VPN/firewall).');
     }
     if ((mode === 'auto' || mode === 'relay') && turnServers.length && (diag.iceGatheringDone || diag.failed) && !count(L, 'relay')) {
       const udpTimedOut = diag.iceErrors.some((e) => /^turn:/i.test(e.url || '') && /udp/i.test(e.url || '') && /timed out/i.test(e.text || ''));
       const hasTcpTls = turnServers.some((s) => [].concat(s.urls).some((u) => /^turns:|transport=tcp/i.test(u)));
-      items.push('No relay candidate: this device could not reach the TURN server.' +
+      hints.push('No relay candidate: this device could not reach the TURN server.' +
         (udpTimedOut ? (hasTcpTls ? ' UDP to the relay timed out; TCP/TLS also did not work.' : ' <b>UDP to the relay timed out and no TCP/TLS URL is configured</b>: add the <code>?transport=tcp</code> and <code>turns:…:443?transport=tcp</code> URLs.') : ''));
     }
     // same LAN subnet?
@@ -513,23 +514,27 @@
     const rv4 = remoteHosts.filter((c) => isPrivateV4(c.address)).map((c) => subnet24(c.address));
     const shared = lv4.filter((s) => rv4.includes(s));
     if (shared.length) {
-      items.push(`Both devices are on the same subnet (${shared[0]}.x): a direct LAN route should be possible. If it still fails, something is blocking device-to-device traffic (laptop firewall, VPN "block local LAN", or router client isolation).`);
+      hints.push(`Both devices are on the same subnet (${shared[0]}.x): a direct LAN route should be possible. If it still fails, something is blocking device-to-device traffic (laptop firewall, VPN "block local LAN", or router client isolation).`);
     } else if (lv4.length && rv4.length) {
-      items.push(`The devices' local addresses are on different subnets (${[...new Set(lv4)].join(', ')} vs ${[...new Set(rv4)].join(', ')}). Probably not on the same LAN segment from WebRTC's point of view (VPN?).`);
+      hints.push(`The devices' local addresses are on different subnets (${[...new Set(lv4)].join(', ')} vs ${[...new Set(rv4)].join(', ')}). Probably not on the same LAN segment from WebRTC's point of view (VPN?).`);
     }
     const lPub = L.filter((c) => c.type === 'srflx').map((c) => c.address);
     const rPub = R.filter((c) => c.type === 'srflx').map((c) => c.address);
     if (lPub.some((a) => rPub.includes(a))) {
-      items.push('Both devices have the same public IP (same internet connection). The public route then needs router "hairpin" support, which many home routers lack.');
+      hints.push('Both devices have the same public IP (same internet connection). The public route then needs router "hairpin" support, which many home routers lack.');
     } else if (lPub.length && rPub.length) {
-      items.push('The devices have different public IPs: one is likely going out via a VPN or mobile data, so they look like they are on different networks.');
+      hints.push('The devices have different public IPs: one is likely going out via a VPN or mobile data, so they look like they are on different networks.');
     }
     if (diag.lanNoReply) {
-      items.push(`<b>${diag.lanNoReply} checks sent to the other device's wifi address got NO reply.</b> Something on this device is stopping LAN traffic. Usually a VPN that routes the local subnet into its tunnel. For Cloudflare WARP, run <code>warp-cli override local-network allow</code> (if your company allows it), then retry. Otherwise check the firewall.`);
+      hints.push(`<b>${diag.lanNoReply} checks sent to the other device's wifi address got NO reply.</b> Something on this device is stopping LAN traffic. Usually a VPN that routes the local subnet into its tunnel. For Cloudflare WARP, run <code>warp-cli override local-network allow</code> (if your company allows it), then retry. Otherwise check the firewall.`);
     }
     if (diag.mdnsUnresolved) {
-      items.push('<b>This device could not resolve the other device&#39;s ".local" names</b>, so the direct LAN route was never tried from this side. Tick "Reveal real local IPs" on the other device.');
+      hints.push('<b>This device could not resolve the other device&#39;s ".local" names</b>, so the direct LAN route was never tried from this side. Tick "Reveal real local IPs" on the other device.');
     }
+    const connected = !!diag.selected && !diag.failed;
+    if (!connected) items.push(...hints);
+    else if (hints.length) items.push(`<span class="small">${hints.length} troubleshooting hint(s) hidden while connected. They are still included in Copy logs, and reappear if the connection fails.</span>`);
+    diag.allHints = hints;
     if (diag.selected) {
       const rtt = diag.selected.rtt != null ? ` (ICE RTT ${(diag.selected.rtt * 1000).toFixed(1)}ms)` : '';
       items.push(`<b>Connected route: ${routeName(diag.selected.local, diag.selected.remote)}</b>${rtt}`);
@@ -543,7 +548,11 @@
     $('diagnosis').innerHTML = items.map((s) => `<li>${s}</li>`).join('');
   }
   function diagnosisText() {
-    return [...$('diagnosis').querySelectorAll('li')].map((li) => '- ' + li.textContent).join('\n');
+    const shown = [...$('diagnosis').querySelectorAll('li')].map((li) => '- ' + li.textContent);
+    const hidden = diag.selected && !diag.failed
+      ? (diag.allHints || []).map((h) => '- (hint) ' + h.replace(/<[^>]+>/g, '').replace(/&#39;/g, "'"))
+      : [];
+    return shown.concat(hidden).join('\n');
   }
 
   // ---------- Status ----------

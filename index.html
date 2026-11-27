@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>P2P Wifi Ping Pong</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <h1>P2P Wifi Ping Pong</h1>
+    <span id="version" class="pill"></span>
+    <span id="status" class="pill status-idle">starting…</span>
+  </header>
+
+  <main>
+    <!-- Host view: shows QR for the other device to scan -->
+    <section id="host-view" class="card hidden">
+      <h2>Scan this with the other device</h2>
+      <div id="qr" aria-label="QR code"></div>
+      <p class="small">Code: <strong id="my-code">…</strong></p>
+      <p class="small"><a id="join-link" href="#" target="_blank" rel="noopener">join link</a>
+        <button id="copy-link" class="link-btn" type="button">copy link</button></p>
+      <details>
+        <summary>No camera? Join by code instead</summary>
+        <form id="join-form">
+          <input id="join-code" placeholder="p2pwt-xxxxxx" autocomplete="off" autocapitalize="off">
+          <button type="submit">Join</button>
+        </form>
+      </details>
+    </section>
+
+    <!-- Guest view: shown while connecting -->
+    <section id="guest-view" class="card hidden">
+      <h2>Connecting to <span id="target-code"></span>…</h2>
+      <p id="guest-msg" class="small">Waiting for the connection to open.</p>
+      <button id="retry" type="button" class="hidden">Retry</button>
+    </section>
+
+    <!-- Game: shown once connected -->
+    <section id="game-view" class="card hidden">
+      <canvas id="court" width="360" height="480"></canvas>
+      <div id="stats" class="stats"></div>
+      <label class="small">Slow-motion factor <span id="k-val"></span>
+        <input id="k" type="range" min="10" max="400" step="10" value="100">
+      </label>
+    </section>
+
+    <!-- Diagnostics -->
+    <section class="card">
+      <h2>Connection test mode</h2>
+      <div id="modes" class="modes"></div>
+      <p id="mode-desc" class="small"></p>
+      <label class="small check"><input type="checkbox" id="reveal"> Reveal real local IPs (asks for mic permission; Chrome hides local IPs otherwise)</label>
+      <details>
+        <summary>Custom TURN server (optional)</summary>
+        <p class="small">Used in "Auto" and "Relay" modes, before the free public relays (freestun.net, Open Relay), which may be down. A free metered.ca account gives you a reliable one.</p>
+        <input id="turn-urls" placeholder="turn:example.com:3478 (comma separated)">
+        <input id="turn-user" placeholder="username">
+        <input id="turn-cred" placeholder="credential" type="password">
+        <label class="small check"><input type="checkbox" id="turn-in-link"> Include TURN details in the QR link (in the # part, never sent to a server)</label>
+        <button id="turn-save" type="button">Save &amp; restart</button>
+      </details>
+    </section>
+
+    <section class="card">
+      <h2>Diagnosis</h2>
+      <ul id="diagnosis" class="small"></ul>
+      <h2>Logs</h2>
+      <div class="row">
+        <button id="copy-logs" type="button">Copy logs</button>
+        <button id="share-logs" type="button" class="hidden">Share logs</button>
+        <button id="pull-logs" type="button" class="hidden">Get other device's logs</button>
+        <button id="new-session" type="button">New session</button>
+      </div>
+      <pre id="log"></pre>
+    </section>
+  </main>
+
+  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

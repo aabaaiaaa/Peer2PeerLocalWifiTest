@@ -1,0 +1,1061 @@
+/* P2P Wifi Ping Pong — single-page WebRTC (PeerJS) connectivity test.
+ * No backend except the public PeerJS signalling server (0.peerjs.com)
+ * and, in relay mode, a TURN server. */
+(() => {
+  'use strict';
+
+  const VERSION = 'v1.0.0';
+  const ID_PREFIX = 'p2pwt-';
+
+  // ---------- URL params ----------
+  const params = new URLSearchParams(location.search);
+  const hashParams = new URLSearchParams(location.hash.slice(1));
+  const MODES = {
+    auto: {
+      label: 'Auto',
+      desc: 'Auto: Google STUN + free public TURN relays (like most PeerJS apps). Tries direct routes first and falls back to relay.',
+    },
+    local: {
+      label: 'Local only',
+      desc: 'Local only: no STUN/TURN servers. Only the devices\' own wifi addresses are tried. Works only if the devices can reach each other directly on the LAN.',
+    },
+    stun: {
+      label: 'STUN only',
+      desc: 'STUN only: local addresses + public addresses found via Google STUN. No relay. Tests direct and router "hairpin" routes.',
+    },
+    relay: {
+      label: 'Relay only',
+      desc: 'Relay only: forces all traffic through a TURN relay server. Should work almost anywhere, but it is not direct and is slower.',
+    },
+  };
+  const mode = MODES[params.get('mode')] ? params.get('mode') : 'auto';
+  const joinId = (params.get('join') || '').trim() || null;
+  const role = joinId ? 'guest' : 'host';
+  const reveal = params.get('reveal') === '1';
+  const debugLevel = Math.max(0, Math.min(3, parseInt(params.get('debug') || '2', 10) || 0));
+
+  const $ = (id) => document.getElementById(id);
+
+  // ---------- Logging ----------
+  const t0 = performance.now();
+  const logLines = [];
+  let remoteLogText = '';
+  const logEl = $('log');
+
+  function fmt(v) {
+    if (v instanceof Error) return `${v.name}: ${v.message}`;
+    if (typeof v === 'string') return v;
+    try {
+      const s = JSON.stringify(v);
+      return s && s.length > 400 ? s.slice(0, 400) + '…' : s;
+    } catch (e) {
+      return String(v);
+    }
+  }
+
+  function log(msg, level = 'info') {
+    const d = new Date();
+    const line = `${d.toISOString().slice(11, 23)} +${((performance.now() - t0) / 1000).toFixed(3)}s [${level}] ${msg}`;
+    logLines.push(line);
+    if (logLines.length > 4000) logLines.shift();
+    logEl.textContent += line + '\n';
+    if (logEl.textContent.length > 200000) logEl.textContent = logEl.textContent.slice(-150000);
+    logEl.scrollTop = logEl.scrollHeight;
+    (level === 'error' ? console.error : level === 'warn' ? console.warn : console.log)(line);
+  }
+
+  window.addEventListener('error', (e) => log(`window error: ${e.message} @ ${e.filename}:${e.lineno}`, 'error'));
+  window.addEventListener('unhandledrejection', (e) => log(`unhandled rejection: ${fmt(e.reason)}`, 'error'));
+  document.addEventListener('visibilitychange', () => log(`page visibility: ${document.visibilityState}`));
+  window.addEventListener('online', () => log('browser reports: online'));
+  window.addEventListener('offline', () => log('browser reports: OFFLINE', 'warn'));
+
+  function netInfo() {
+    const c = navigator.connection;
+    if (!c) return 'navigator.connection not available';
+    return `type=${c.type || '?'} effectiveType=${c.effectiveType || '?'} downlink=${c.downlink ?? '?'}Mbps rtt=${c.rtt ?? '?'}ms`;
+  }
+  if (navigator.connection && navigator.connection.addEventListener) {
+    navigator.connection.addEventListener('change', () => log(`network changed: ${netInfo()}`, 'warn'));
+  }
+
+  // ---------- Address helpers (mask before logging) ----------
+  function classifyAddr(a) {
+    if (!a) return 'none';
+    a = String(a).toLowerCase();
+    if (a.endsWith('.local')) return 'mdns-hidden';
+    if (a.includes(':')) {
+      if (a.startsWith('fe80')) return 'ipv6-linklocal';
+      if (a.startsWith('fc') || a.startsWith('fd')) return 'ipv6-private';
+      if (a === '::1') return 'loopback';
+      return 'ipv6-public';
+    }
+    const p = a.split('.').map(Number);
+    if (p.length !== 4 || p.some(isNaN)) return 'unknown';
+    if (p[0] === 0) return 'unspecified';
+    if (p[0] === 127) return 'loopback';
+    if (p[0] === 10) return 'private-10.x';
+    if (p[0] === 172 && p[1] >= 16 && p[1] <= 31) return 'private-172.x';
+    if (p[0] === 192 && p[1] === 168) return 'private-192.168.x';
+    if (p[0] === 100 && p[1] >= 64 && p[1] <= 127) return 'cgnat-100.64.x';
+    if (p[0] === 169 && p[1] === 254) return 'linklocal-169.254';
+    return 'public';
+  }
+  function isPrivateV4(a) {
+    return /^private-|^cgnat|^linklocal/.test(classifyAddr(a));
+  }
+  function maskAddr(a) {
+    if (!a) return '?';
+    a = String(a);
+    if (a.toLowerCase().endsWith('.local')) return a.slice(0, 8) + '….local';
+    if (a.includes(':')) return a.split(':').slice(0, 2).join(':') + ':…';
+    const p = a.split('.');
+    if (p.length !== 4) return a;
+    if (isPrivateV4(a)) return `${p[0]}.${p[1]}.${p[2]}.x`; // private: keep subnet, useful for diagnosis
+    return `${p[0]}.${p[1]}.x.x`;
+  }
+  function subnet24(a) {
+    const p = String(a).split('.');
+    return p.length === 4 ? p.slice(0, 3).join('.') : null;
+  }
+
+  function parseCand(str) {
+    if (!str) return null;
+    const m = str.match(/candidate:\S+ (\d+) (\w+) (\d+) (\S+) (\d+) typ (\w+)/i);
+    if (!m) return null;
+    const tcp = str.match(/tcptype (\w+)/);
+    return {
+      component: m[1],
+      protocol: m[2].toLowerCase(),
+      priority: +m[3],
+      address: m[4],
+      port: +m[5],
+      type: m[6],
+      tcptype: tcp ? tcp[1] : null,
+    };
+  }
+  function describeCand(c) {
+    if (!c) return '(unparsed)';
+    return `${c.type} ${c.protocol}${c.tcptype ? '/' + c.tcptype : ''} ${maskAddr(c.address)}:${c.port} [${classifyAddr(c.address)}]`;
+  }
+
+  // ---------- ICE config ----------
+  const GOOGLE_STUN = { urls: 'stun:stun.l.google.com:19302' };
+  // NOTE: PeerJS's own TURN servers (eu-0/us-0.turn.peerjs.com) no longer resolve in DNS,
+  // so we use best-effort free public relays instead. They may be down — the logs say so.
+  // For a reliable relay, put your own (e.g. free metered.ca account) in "Custom TURN server".
+  let PUBLIC_TURN = [];
+  async function buildPublicTurn() {
+    const list = [{ urls: ['turn:freestun.net:3478', 'turn:freestun.net:3478?transport=tcp'], username: 'free', credential: 'free' }];
+    try {
+      // Metered "Open Relay" static-auth: time-limited HMAC credentials from its published secret.
+      const username = `${Math.floor(Date.now() / 1000) + 6 * 3600}:p2pwt`;
+      const key = await crypto.subtle.importKey('raw', new TextEncoder().encode('openrelayprojectsecret'), { name: 'HMAC', hash: 'SHA-1' }, false, ['sign']);
+      const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(username));
+      const credential = btoa(String.fromCharCode(...new Uint8Array(sig)));
+      list.push({ urls: ['turn:staticauth.openrelay.metered.ca:80', 'turn:staticauth.openrelay.metered.ca:443?transport=tcp'], username, credential });
+    } catch (e) {
+      log(`could not build Open Relay credentials: ${fmt(e)}`, 'warn');
+    }
+    // Local DNS (VPN, router, ISP) may not resolve the relay hostnames. Resolve them via
+    // Google DNS-over-HTTPS too and add raw-IP URLs (fine for turn:, which has no TLS cert check).
+    await Promise.all(list.map(async (srv) => {
+      const extra = [];
+      for (const u of srv.urls) {
+        const m = u.match(/^(turns?):([^:?]+)(:\d+)?(\?.*)?$/);
+        if (!m || /^[\d.]+$/.test(m[2]) || m[1] === 'turns') continue;
+        const ips = await dohResolve(m[2]);
+        ips.slice(0, 1).forEach((ip) => extra.push(`${m[1]}:${ip}${m[3] || ''}${m[4] || ''}`));
+      }
+      srv.urls = srv.urls.concat(extra);
+    }));
+    return list;
+  }
+
+  const dohCache = {};
+  async function dohResolve(host) {
+    if (dohCache[host]) return dohCache[host];
+    dohCache[host] = (async () => {
+      try {
+        const ctl = new AbortController();
+        const timer = setTimeout(() => ctl.abort(), 3000);
+        const r = await fetch(`https://dns.google/resolve?name=${encodeURIComponent(host)}&type=A`, { signal: ctl.signal });
+        clearTimeout(timer);
+        const j = await r.json();
+        const ips = (j.Answer || []).filter((a) => a.type === 1).map((a) => a.data)
+          .filter((ip) => classifyAddr(ip) === 'public' && !ip.startsWith('192.0.2.'));
+        log(`DNS-over-HTTPS: ${host} -> ${ips.length ? ips.join(', ') : 'no A record'}`);
+        return ips;
+      } catch (e) {
+        log(`DNS-over-HTTPS lookup for ${host} failed: ${fmt(e)}`, 'warn');
+        return [];
+      }
+    })();
+    return dohCache[host];
+  }
+
+  function loadTurn() {
+    let t = null;
+    try {
+      const h = hashParams.get('turn');
+      if (h) t = JSON.parse(atob(h));
+    } catch (e) {
+      log('could not parse TURN details from link', 'warn');
+    }
+    if (!t) {
+      try {
+        t = JSON.parse(localStorage.getItem('p2pwt-turn') || 'null');
+      } catch (e) { /* storage unavailable */ }
+    }
+    if (!t || !t.urls || !t.urls.length) return null;
+    return t;
+  }
+  const customTurn = loadTurn();
+
+  function iceConfig() {
+    switch (mode) {
+      case 'local':
+        return { iceServers: [] };
+      case 'stun':
+        return { iceServers: [GOOGLE_STUN] };
+      case 'relay':
+        return { iceServers: (customTurn ? [customTurn] : []).concat(PUBLIC_TURN), iceTransportPolicy: 'relay' };
+      default:
+        return { iceServers: [GOOGLE_STUN].concat(customTurn ? [customTurn] : [], PUBLIC_TURN) };
+    }
+  }
+  function redactConfig(cfg) {
+    return {
+      ...cfg,
+      iceServers: (cfg.iceServers || []).map((s) => ({ urls: s.urls, ...(s.username ? { username: s.username, credential: '***' } : {}) })),
+    };
+  }
+
+  // ---------- Diagnostics state ----------
+  const diag = {
+    local: [],
+    remote: [],
+    iceErrors: [],
+    selected: null,
+    iceState: 'new',
+    connected: false,
+    failed: false,
+    remoteHello: null,
+  };
+
+  function watchPc(pc) {
+    if (!pc || pc.__p2pwtWatched) return;
+    pc.__p2pwtWatched = true;
+    try {
+      log(`RTCPeerConnection created, config=${fmt(redactConfig(pc.getConfiguration()))}`);
+    } catch (e) {
+      log('RTCPeerConnection created');
+    }
+    pc.addEventListener('icecandidate', (e) => {
+      if (!e.candidate || !e.candidate.candidate) {
+        log(`ICE gathering finished: ${diag.local.length} local candidate(s)`);
+        return;
+      }
+      const c = parseCand(e.candidate.candidate);
+      if (c) diag.local.push(c);
+      log(`local candidate: ${describeCand(c)}`);
+      renderDiagnosis();
+    });
+    pc.addEventListener('icecandidateerror', (e) => {
+      const entry = { url: e.url, code: e.errorCode, text: e.errorText };
+      diag.iceErrors.push(entry);
+      log(`ICE candidate error: url=${e.url} code=${e.errorCode} "${e.errorText}" local=${maskAddr(e.address)}:${e.port ?? ''}`, 'warn');
+    });
+    pc.addEventListener('icegatheringstatechange', () => log(`iceGatheringState=${pc.iceGatheringState}`));
+    pc.addEventListener('signalingstatechange', () => log(`signalingState=${pc.signalingState}`));
+    pc.addEventListener('iceconnectionstatechange', () => {
+      diag.iceState = pc.iceConnectionState;
+      const lvl = /failed|disconnected/.test(pc.iceConnectionState) ? 'warn' : 'info';
+      log(`iceConnectionState=${pc.iceConnectionState}`, lvl);
+      if (pc.iceConnectionState === 'failed') {
+        diag.failed = true;
+        setStatus('connection failed', 'bad');
+        dumpStats(pc, 'ice failed');
+      }
+      if (pc.iceConnectionState === 'disconnected') setStatus('connection interrupted…', 'warn');
+      if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+        setTimeout(() => dumpStats(pc, 'ice ' + pc.iceConnectionState), 300);
+      }
+      renderDiagnosis();
+    });
+    pc.addEventListener('connectionstatechange', () => log(`connectionState=${pc.connectionState}`));
+  }
+
+  function statCandDesc(c) {
+    if (!c) return '?';
+    let addr = c.address || c.ip;
+    if (!addr) {
+      // Chrome omits hidden (mDNS) addresses from stats; recover the .local name by port.
+      const m = diag.local.concat(diag.remote).find((x) => x.port === c.port && x.protocol === c.protocol && x.type === c.candidateType);
+      addr = m ? m.address : 'hidden';
+    }
+    let s = `${c.candidateType} ${c.protocol} ${maskAddr(addr)}:${c.port} [${classifyAddr(addr)}]`;
+    if (c.relayProtocol) s += ` relayProto=${c.relayProtocol}`;
+    if (c.url) s += ` via ${c.url}`;
+    return s;
+  }
+
+  async function dumpStats(pc, why) {
+    if (!pc) return;
+    let stats;
+    try {
+      stats = await pc.getStats();
+    } catch (e) {
+      log(`getStats failed: ${fmt(e)}`, 'warn');
+      return;
+    }
+    const byId = {};
+    const pairs = [];
+    let selectedId = null;
+    stats.forEach((r) => {
+      byId[r.id] = r;
+      if (r.type === 'candidate-pair') pairs.push(r);
+      if (r.type === 'transport' && r.selectedCandidatePairId) selectedId = r.selectedCandidatePairId;
+    });
+    if (!selectedId) {
+      const p = pairs.find((p) => p.nominated && p.state === 'succeeded') || pairs.find((p) => p.selected);
+      if (p) selectedId = p.id;
+    }
+    log(`--- stats (${why}): ${pairs.length} candidate pair(s) checked ---`);
+    for (const p of pairs) {
+      const l = byId[p.localCandidateId];
+      const r = byId[p.remoteCandidateId];
+      const rtt = p.currentRoundTripTime != null ? `${(p.currentRoundTripTime * 1000).toFixed(1)}ms` : '-';
+      log(`  pair ${p.state}${p.nominated ? ' nominated' : ''}${p.id === selectedId ? ' <== SELECTED' : ''}: ` +
+        `${statCandDesc(l)}  <->  ${statCandDesc(r)}  rtt=${rtt} req=${p.requestsSent ?? '?'} resp=${p.responsesReceived ?? '?'}`);
+    }
+    if (selectedId && byId[selectedId]) {
+      const p = byId[selectedId];
+      const l = byId[p.localCandidateId];
+      const r = byId[p.remoteCandidateId];
+      diag.selected = { local: l, remote: r, rtt: p.currentRoundTripTime };
+      log(`SELECTED ROUTE: ${routeName(l, r)} | local ${statCandDesc(l)} <-> remote ${statCandDesc(r)}`);
+    } else {
+      log('no selected candidate pair yet');
+    }
+    renderDiagnosis();
+  }
+
+  function routeName(l, r) {
+    const lt = l && l.candidateType;
+    const rt = r && r.candidateType;
+    if (lt === 'relay' || rt === 'relay') return 'RELAY (via TURN server, not direct)';
+    if (lt === 'host' && rt === 'host') return 'DIRECT over local network (LAN)';
+    if (lt === 'srflx' || rt === 'srflx') return 'via PUBLIC address (NAT / router hairpin)';
+    if (lt === 'prflx' || rt === 'prflx') return 'DIRECT (peer-reflexive, discovered during checks)';
+    return `${lt}/${rt}`;
+  }
+
+  // ---------- Diagnosis (human-readable hints) ----------
+  function renderDiagnosis() {
+    const items = [];
+    const L = diag.local;
+    const R = diag.remote;
+    const count = (arr, t) => arr.filter((c) => c.type === t).length;
+    items.push(`Mode: <b>${MODES[mode].label}</b>${reveal ? ' + reveal local IPs' : ''}. Role: ${role}. Network: ${netInfo()}`);
+    if (L.length) {
+      items.push(`This device offered ${L.length} route(s): host=${count(L, 'host')} srflx(public)=${count(L, 'srflx')} relay=${count(L, 'relay')}`);
+    }
+    if (R.length) {
+      items.push(`Other device offered ${R.length} route(s): host=${count(R, 'host')} srflx(public)=${count(R, 'srflx')} relay=${count(R, 'relay')}`);
+    }
+    const localHosts = L.filter((c) => c.type === 'host');
+    const remoteHosts = R.filter((c) => c.type === 'host');
+    if (localHosts.length && localHosts.every((c) => classifyAddr(c.address) === 'mdns-hidden')) {
+      items.push('This device hides its local IP behind a random ".local" name (normal for Chrome). If the other device cannot resolve it, the direct LAN route fails. Try ticking "Reveal real local IPs" on both devices.');
+    }
+    const vpnish = localHosts.filter((c) => /private-10|private-172|cgnat/.test(classifyAddr(c.address)));
+    if (vpnish.length) {
+      items.push(`This device has address(es) in ${[...new Set(vpnish.map((c) => maskAddr(c.address)))].join(', ')}. On a laptop these are often a VPN or virtual adapter rather than the wifi.`);
+    }
+    if ((mode === 'auto' || mode === 'stun') && L.length && (diag.iceGatheringDone || diag.failed) && !count(L, 'srflx')) {
+      items.push('No public (srflx) address found: STUN got no answer. Outbound UDP may be blocked (VPN/firewall).');
+    }
+    if ((mode === 'auto' || mode === 'relay') && (diag.iceGatheringDone || diag.failed) && !count(L, 'relay')) {
+      items.push('No relay candidate: this device could not reach the TURN server.');
+    }
+    // same LAN subnet?
+    const lv4 = localHosts.filter((c) => isPrivateV4(c.address)).map((c) => subnet24(c.address));
+    const rv4 = remoteHosts.filter((c) => isPrivateV4(c.address)).map((c) => subnet24(c.address));
+    const shared = lv4.filter((s) => rv4.includes(s));
+    if (shared.length) {
+      items.push(`Both devices are on the same subnet (${shared[0]}.x): a direct LAN route should be possible. If it still fails, something is blocking device-to-device traffic (laptop firewall, VPN "block local LAN", or router client isolation).`);
+    } else if (lv4.length && rv4.length) {
+      items.push(`The devices' local addresses are on different subnets (${[...new Set(lv4)].join(', ')} vs ${[...new Set(rv4)].join(', ')}). Probably not on the same LAN segment from WebRTC's point of view (VPN?).`);
+    }
+    const lPub = L.filter((c) => c.type === 'srflx').map((c) => c.address);
+    const rPub = R.filter((c) => c.type === 'srflx').map((c) => c.address);
+    if (lPub.some((a) => rPub.includes(a))) {
+      items.push('Both devices have the same public IP (same internet connection). The public route then needs router "hairpin" support, which many home routers lack.');
+    } else if (lPub.length && rPub.length) {
+      items.push('The devices have different public IPs: one is likely going out via a VPN or mobile data, so they look like they are on different networks.');
+    }
+    if (diag.selected) {
+      const rtt = diag.selected.rtt != null ? ` (ICE RTT ${(diag.selected.rtt * 1000).toFixed(1)}ms)` : '';
+      items.push(`<b>Connected route: ${routeName(diag.selected.local, diag.selected.remote)}</b>${rtt}`);
+    }
+    if (diag.failed) {
+      items.push('<b>Connection failed.</b> Copy the logs from both devices (or use "Get other device\'s logs" if connected once) and try the other modes.');
+    }
+    if (diag.remoteHello && diag.remoteHello.ver !== VERSION) {
+      items.push(`Version mismatch: other device runs ${diag.remoteHello.ver}. Reload both pages.`);
+    }
+    $('diagnosis').innerHTML = items.map((s) => `<li>${s}</li>`).join('');
+  }
+  function diagnosisText() {
+    return [...$('diagnosis').querySelectorAll('li')].map((li) => '- ' + li.textContent).join('\n');
+  }
+
+  // ---------- Status ----------
+  function setStatus(text, kind = 'idle') {
+    const el = $('status');
+    el.textContent = text;
+    el.className = `pill status-${kind}`;
+  }
+
+  // ---------- UI setup ----------
+  $('version').textContent = VERSION;
+  const modesEl = $('modes');
+  for (const [key, m] of Object.entries(MODES)) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.textContent = m.label;
+    if (key === mode) b.classList.add('active');
+    b.addEventListener('click', () => navigate({ mode: key }));
+    modesEl.appendChild(b);
+  }
+  $('mode-desc').textContent = MODES[mode].desc;
+  $('reveal').checked = reveal;
+  $('reveal').addEventListener('change', (e) => navigate({ reveal: e.target.checked }));
+
+  if (customTurn) {
+    $('turn-urls').value = [].concat(customTurn.urls).join(', ');
+    $('turn-user').value = customTurn.username || '';
+    $('turn-cred').value = customTurn.credential || '';
+  }
+  try { $('turn-in-link').checked = localStorage.getItem('p2pwt-turn-in-link') === '1'; } catch (e) { /* ignore */ }
+  $('turn-save').addEventListener('click', () => {
+    const urls = $('turn-urls').value.split(',').map((s) => s.trim()).filter(Boolean);
+    const t = urls.length ? { urls, username: $('turn-user').value.trim(), credential: $('turn-cred').value } : null;
+    try {
+      if (t) localStorage.setItem('p2pwt-turn', JSON.stringify(t));
+      else localStorage.removeItem('p2pwt-turn');
+      localStorage.setItem('p2pwt-turn-in-link', $('turn-in-link').checked ? '1' : '0');
+    } catch (e) {
+      log('could not save TURN details (storage blocked)', 'warn');
+    }
+    navigate({}, true);
+  });
+
+  function baseUrl() {
+    return location.origin + location.pathname;
+  }
+  function navigate(changes, dropHash = false) {
+    const q = new URLSearchParams();
+    const m = changes.mode || mode;
+    const r = changes.reveal !== undefined ? changes.reveal : reveal;
+    // Host switching mode = fresh session. Guest keeps the host code.
+    if (joinId) q.set('join', joinId);
+    if (m !== 'auto') q.set('mode', m);
+    if (r) q.set('reveal', '1');
+    if (debugLevel !== 2) q.set('debug', String(debugLevel));
+    const qs = q.toString();
+    location.href = baseUrl() + (qs ? '?' + qs : '') + (dropHash ? '' : location.hash);
+  }
+  $('new-session').addEventListener('click', () => {
+    const q = new URLSearchParams();
+    if (mode !== 'auto') q.set('mode', mode);
+    if (reveal) q.set('reveal', '1');
+    const qs = q.toString();
+    location.href = baseUrl() + (qs ? '?' + qs : '');
+  });
+
+  function joinUrlFor(id) {
+    const q = new URLSearchParams();
+    q.set('join', id);
+    if (mode !== 'auto') q.set('mode', mode);
+    if (reveal) q.set('reveal', '1');
+    let url = baseUrl() + '?' + q.toString();
+    let includeTurn = false;
+    try { includeTurn = localStorage.getItem('p2pwt-turn-in-link') === '1'; } catch (e) { /* ignore */ }
+    if (customTurn && includeTurn) url += '#turn=' + btoa(JSON.stringify(customTurn));
+    return url;
+  }
+
+  // ---------- Logs copy / share ----------
+  function fullLogText() {
+    const safeUrl = location.href.split('#')[0];
+    const header = [
+      `===== P2P Wifi Ping Pong ${VERSION} — ${role.toUpperCase()} — ${new Date().toISOString()} =====`,
+      `url: ${safeUrl}`,
+      `userAgent: ${navigator.userAgent}`,
+      `network: ${netInfo()}`,
+      `mode: ${mode} reveal=${reveal} customTurn=${customTurn ? 'yes' : 'no'}`,
+      `ice config: ${fmt(redactConfig(iceConfig()))}`,
+      'diagnosis:',
+      diagnosisText(),
+      '----- log -----',
+    ].join('\n');
+    let txt = header + '\n' + logLines.join('\n');
+    if (remoteLogText) txt += '\n\n' + remoteLogText;
+    return txt;
+  }
+  async function copyText(text) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch (e) {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      let ok = false;
+      try { ok = document.execCommand('copy'); } catch (e2) { ok = false; }
+      ta.remove();
+      return ok;
+    }
+  }
+  $('copy-logs').addEventListener('click', async () => {
+    const ok = await copyText(fullLogText());
+    $('copy-logs').textContent = ok ? 'Copied!' : 'Copy failed — use Share';
+    setTimeout(() => ($('copy-logs').textContent = 'Copy logs'), 2000);
+  });
+  if (navigator.share) {
+    $('share-logs').classList.remove('hidden');
+    $('share-logs').addEventListener('click', () => {
+      navigator.share({ title: `P2P logs ${VERSION}`, text: fullLogText() }).catch((e) => log(`share cancelled/failed: ${fmt(e)}`));
+    });
+  }
+  $('copy-link').addEventListener('click', async () => {
+    const ok = await copyText($('join-link').href);
+    $('copy-link').textContent = ok ? 'copied' : 'copy failed';
+    setTimeout(() => ($('copy-link').textContent = 'copy link'), 2000);
+  });
+  $('pull-logs').addEventListener('click', () => {
+    if (conn && conn.open) {
+      send({ t: 'logs-req' });
+      log('requested logs from other device');
+    }
+  });
+
+  // ---------- Startup ----------
+  log(`P2P Wifi Ping Pong ${VERSION} starting as ${role.toUpperCase()}${joinId ? ' joining ' + joinId : ''}`);
+  log(`userAgent: ${navigator.userAgent}`);
+  log(`network: ${netInfo()}`);
+  log(`mode=${mode} reveal=${reveal} debug=${debugLevel} customTurn=${customTurn ? 'yes' : 'no'} secureContext=${window.isSecureContext}`);
+  renderDiagnosis();
+
+  let peer = null;
+  let conn = null;
+  let connectTimer = null;
+  let mediaStream = null;
+
+  async function start() {
+    if (typeof window.Peer === 'undefined') {
+      log('PeerJS library failed to load from unpkg.com (blocked or offline?)', 'error');
+      setStatus('PeerJS failed to load', 'bad');
+      return;
+    }
+    if (typeof window.RTCPeerConnection === 'undefined') {
+      log('This browser has no WebRTC (RTCPeerConnection missing)', 'error');
+      setStatus('no WebRTC', 'bad');
+      return;
+    }
+    PUBLIC_TURN = await buildPublicTurn();
+    log(`ice config: ${fmt(redactConfig(iceConfig()))}`);
+    if (reveal) {
+      try {
+        log('requesting mic permission so Chrome exposes real local IPs instead of .local names…');
+        mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        log('mic permission granted; keeping stream open while the page is open (mic is not sent anywhere)');
+      } catch (e) {
+        log(`mic permission not granted (${fmt(e)}); local IPs will stay hidden`, 'warn');
+      }
+    }
+    if (role === 'host') startHost();
+    else startGuest();
+  }
+
+  function randomId() {
+    const chars = 'abcdefghjkmnpqrstuvwxyz23456789';
+    let s = '';
+    const buf = new Uint32Array(6);
+    crypto.getRandomValues(buf);
+    for (const n of buf) s += chars[n % chars.length];
+    return s;
+  }
+
+  function makePeer(id) {
+    const p = new window.Peer(id, {
+      config: iceConfig(),
+      debug: debugLevel,
+      logFunction: (level, ...rest) => {
+        const lvl = level === 1 ? 'error' : level === 2 ? 'warn' : 'debug';
+        log('peerjs: ' + rest.slice(rest[0] === 'PeerJS: ' ? 1 : 0).map(fmt).join(' '), lvl);
+      },
+    });
+    p.on('open', (myId) => {
+      log(`signalling server connected (0.peerjs.com), my id=${myId}`);
+      hookSocket(p);
+    });
+    p.on('error', (err) => {
+      log(`peer error type=${err.type} message=${err.message}`, 'error');
+      if (err.type === 'peer-unavailable') {
+        setStatus('host code not found', 'bad');
+        $('guest-msg').textContent = 'The other device\'s code was not found. Is its page still open? Scan a fresh QR code.';
+        $('retry').classList.remove('hidden');
+      } else if (err.type === 'network' || err.type === 'server-error' || err.type === 'socket-error') {
+        setStatus('signalling server problem', 'bad');
+      }
+    });
+    p.on('disconnected', () => {
+      log('disconnected from signalling server (P2P link, if any, is unaffected)', 'warn');
+      setTimeout(() => {
+        if (!p.destroyed && p.disconnected) {
+          log('reconnecting to signalling server…');
+          try { p.reconnect(); } catch (e) { log(`reconnect failed: ${fmt(e)}`, 'warn'); }
+        }
+      }, 2000);
+    });
+    p.on('close', () => log('peer destroyed'));
+    return p;
+  }
+
+  // Watch signalling messages to log the other device's candidates.
+  function hookSocket(p) {
+    if (!p.socket || p.socket.__p2pwtHooked) return;
+    p.socket.__p2pwtHooked = true;
+    try {
+      p.socket.on('message', (m) => {
+        if (!m || !m.type) return;
+        if (m.type === 'CANDIDATE' && m.payload && m.payload.candidate) {
+          const cs = m.payload.candidate.candidate;
+          if (!cs) return;
+          const c = parseCand(cs);
+          if (c) diag.remote.push(c);
+          log(`remote candidate: ${describeCand(c)}`);
+          renderDiagnosis();
+        } else if (m.type === 'OFFER' || m.type === 'ANSWER') {
+          log(`signalling: received ${m.type} from ${m.src}`);
+          const sdp = m.payload && m.payload.sdp && m.payload.sdp.sdp;
+          if (sdp) {
+            for (const line of sdp.split(/\r?\n/)) {
+              if (line.startsWith('a=candidate:')) {
+                const c = parseCand(line.slice(2));
+                if (c) { diag.remote.push(c); log(`remote candidate (in SDP): ${describeCand(c)}`); }
+              }
+            }
+          }
+        } else if (m.type === 'EXPIRE' || m.type === 'ID-TAKEN' || m.type === 'ERROR') {
+          log(`signalling: ${m.type} ${fmt(m.payload)}`, 'warn');
+        }
+      });
+    } catch (e) {
+      log(`could not hook signalling socket: ${fmt(e)}`, 'warn');
+    }
+  }
+
+  function startHost() {
+    $('host-view').classList.remove('hidden');
+    setStatus('connecting to signalling server…', 'idle');
+    const id = ID_PREFIX + randomId();
+    peer = makePeer(id);
+    peer.on('open', (myId) => {
+      showQr(myId);
+      setStatus('waiting for other device', 'warn');
+    });
+    peer.on('connection', (c) => {
+      log(`incoming connection request from ${c.peer} metadata=${fmt(c.metadata)}`);
+      if (conn && conn.open) {
+        log('already connected; rejecting the extra connection', 'warn');
+        c.on('open', () => c.close());
+        return;
+      }
+      if (conn) {
+        log('replacing previous (unopened) connection attempt');
+        try { conn.close(); } catch (e) { /* ignore */ }
+      }
+      setStatus('negotiating…', 'warn');
+      attachConn(c);
+    });
+    $('join-form').addEventListener('submit', (e) => {
+      e.preventDefault();
+      let code = $('join-code').value.trim().toLowerCase();
+      if (!code) return;
+      if (!code.startsWith(ID_PREFIX)) code = ID_PREFIX + code;
+      const q = new URLSearchParams(location.search);
+      q.set('join', code);
+      location.href = baseUrl() + '?' + q.toString() + location.hash;
+    });
+  }
+
+  function showQr(id) {
+    const url = joinUrlFor(id);
+    $('my-code').textContent = id;
+    $('join-link').href = url;
+    $('join-link').textContent = 'join link';
+    if (typeof window.qrcode === 'undefined') {
+      log('QR library failed to load; use the join link or code instead', 'error');
+      $('qr').textContent = 'QR library failed to load — use the code below.';
+      return;
+    }
+    const qr = window.qrcode(0, 'M');
+    qr.addData(url);
+    qr.make();
+    $('qr').innerHTML = qr.createSvgTag({ cellSize: 6, margin: 2, scalable: true });
+    log(`QR code ready for ${url.split('#')[0]}${url.includes('#turn=') ? ' (+TURN details in #)' : ''}`);
+  }
+
+  function startGuest() {
+    $('guest-view').classList.remove('hidden');
+    $('target-code').textContent = joinId;
+    setStatus('connecting to signalling server…', 'idle');
+    peer = makePeer(ID_PREFIX + 'g-' + randomId());
+    peer.on('open', () => connectTo(joinId));
+    $('retry').addEventListener('click', () => location.reload());
+  }
+
+  function connectTo(id) {
+    log(`opening data connection to ${id}…`);
+    setStatus('negotiating…', 'warn');
+    $('guest-msg').textContent = 'Exchanging connection details and trying routes…';
+    const c = peer.connect(id, { reliable: true, serialization: 'json', metadata: { ver: VERSION, mode } });
+    attachConn(c);
+  }
+
+  function attachConn(c) {
+    conn = c;
+    diag.local = [];
+    diag.remote = [];
+    diag.selected = null;
+    diag.failed = false;
+    diag.iceGatheringDone = false;
+
+    const tryWatch = () => {
+      if (c.peerConnection) {
+        watchPc(c.peerConnection);
+        c.peerConnection.addEventListener('icegatheringstatechange', () => {
+          if (c.peerConnection && c.peerConnection.iceGatheringState === 'complete') {
+            diag.iceGatheringDone = true;
+            renderDiagnosis();
+          }
+        });
+        return true;
+      }
+      return false;
+    };
+    if (!tryWatch()) {
+      let n = 0;
+      const iv = setInterval(() => {
+        if (tryWatch() || ++n > 100) clearInterval(iv);
+      }, 50);
+    }
+
+    clearTimeout(connectTimer);
+    connectTimer = setTimeout(() => {
+      if (!c.open) {
+        diag.failed = true;
+        log('connection did not open within 30s — giving up on this attempt', 'error');
+        setStatus('connection timed out', 'bad');
+        $('guest-msg').textContent = 'Could not connect. Copy the logs and try another mode.';
+        $('retry').classList.remove('hidden');
+        dumpStats(c.peerConnection, 'timeout');
+        renderDiagnosis();
+      }
+    }, 30000);
+
+    c.on('open', () => onOpen(c));
+    c.on('data', (d) => onData(d));
+    c.on('close', () => {
+      log('data connection closed', 'warn');
+      if (conn === c) {
+        setStatus('disconnected', 'bad');
+        stopGame();
+      }
+    });
+    c.on('error', (e) => log(`data connection error: ${fmt(e)}`, 'error'));
+  }
+
+  function send(obj) {
+    try {
+      if (conn && conn.open) conn.send(obj);
+    } catch (e) {
+      log(`send failed: ${fmt(e)}`, 'warn');
+    }
+  }
+
+  function onOpen(c) {
+    if (c !== conn) return;
+    clearTimeout(connectTimer);
+    diag.connected = true;
+    diag.failed = false;
+    log('DATA CHANNEL OPEN — devices are connected peer-to-peer');
+    setStatus('connected', 'ok');
+    $('host-view').classList.add('hidden');
+    $('guest-view').classList.add('hidden');
+    $('game-view').classList.remove('hidden');
+    $('pull-logs').classList.remove('hidden');
+    send({ t: 'hello', ver: VERSION, role, mode, reveal, ua: navigator.userAgent, net: netInfo() });
+    setTimeout(() => dumpStats(c.peerConnection, 'connected'), 500);
+    startGame();
+  }
+
+  const remoteLogParts = [];
+  function onData(m) {
+    if (!m || typeof m !== 'object') return;
+    switch (m.t) {
+      case 'hello':
+        diag.remoteHello = m;
+        log(`other device: ${m.role} ${m.ver} mode=${m.mode} reveal=${m.reveal} net: ${m.net} ua: ${m.ua}`);
+        if (m.ver !== VERSION) log(`VERSION MISMATCH: other device is ${m.ver}, this is ${VERSION}`, 'warn');
+        renderDiagnosis();
+        break;
+      case 'ping':
+        send({ t: 'pong', id: m.id, ts: m.ts });
+        break;
+      case 'pong':
+        addRtt(performance.now() - m.ts, 'ping');
+        break;
+      case 'hit':
+        onHit(m);
+        break;
+      case 'logs-req': {
+        const text = fullLogText().split('\n\n===== P2P')[0]; // only own logs
+        const size = 12000;
+        const total = Math.ceil(text.length / size);
+        for (let i = 0; i < total; i++) send({ t: 'logs', part: i, total, text: text.slice(i * size, (i + 1) * size) });
+        log(`sent my logs to other device (${total} part(s))`);
+        break;
+      }
+      case 'logs':
+        remoteLogParts[m.part] = m.text;
+        if (remoteLogParts.filter((x) => x != null).length === m.total) {
+          remoteLogText = remoteLogParts.slice(0, m.total).join('');
+          remoteLogParts.length = 0;
+          log(`received other device's logs (${remoteLogText.length} chars) — they are included when you press Copy logs`);
+          $('pull-logs').textContent = 'Got other logs ✓ (refresh)';
+        }
+        break;
+      default:
+        log(`unknown message ${fmt(m)}`, 'warn');
+    }
+  }
+
+  // ---------- RTT stats ----------
+  const rtt = { last: null, srtt: null, min: Infinity, max: 0, jitter: 0, n: 0, hits: 0 };
+  let route = '';
+  function addRtt(v, src) {
+    if (!(v >= 0) || v > 60000) return;
+    if (rtt.last != null) rtt.jitter += (Math.abs(v - rtt.last) - rtt.jitter) / 8;
+    rtt.last = v;
+    rtt.srtt = rtt.srtt == null ? v : rtt.srtt + (v - rtt.srtt) / 8;
+    rtt.min = Math.min(rtt.min, v);
+    rtt.max = Math.max(rtt.max, v);
+    rtt.n++;
+    if (rtt.n <= 5 || rtt.n % 30 === 0) log(`rtt(${src}) ${v.toFixed(1)}ms avg=${rtt.srtt.toFixed(1)} min=${rtt.min.toFixed(1)} max=${rtt.max.toFixed(1)} jitter=${rtt.jitter.toFixed(1)} n=${rtt.n}`);
+  }
+  function renderStats() {
+    if (diag.selected) route = routeName(diag.selected.local, diag.selected.remote);
+    const f = (v) => (v == null || !isFinite(v) ? '-' : v.toFixed(1) + 'ms');
+    $('stats').innerHTML = [
+      `RTT now: ${f(rtt.last)}`,
+      `RTT avg: ${f(rtt.srtt)}`,
+      `min/max: ${f(rtt.min)} / ${f(rtt.max)}`,
+      `jitter: ${f(rtt.jitter)}`,
+      `rally hits: ${rtt.hits}`,
+      `max real rally: ${rtt.srtt ? (1000 / rtt.srtt).toFixed(0) + ' hits/s' : '-'}`,
+      `<span style="grid-column:1/-1">route: ${route || '…'}</span>`,
+    ].map((s) => (s.startsWith('<span') ? s : `<span>${s}</span>`)).join('');
+  }
+
+  // ---------- Ping-pong game ----------
+  // Court is vertical: my paddle at the bottom, other device at the top.
+  // Ball crossing time = slow-mo factor × measured one-way latency (RTT/2),
+  // so a faster connection = a faster ball. Each crossing is a real message.
+  const canvas = $('court');
+  const ctx = canvas.getContext('2d');
+  const W = 360;
+  const H = 480;
+  const PADDLE_W = 70;
+  const PADDLE_H = 10;
+  const BALL_R = 8;
+  const Y_ME = H - 24;
+  const Y_THEM = 24;
+  let k = 100;
+  $('k').addEventListener('input', (e) => {
+    k = +e.target.value;
+    $('k-val').textContent = `×${k}`;
+  });
+  $('k-val').textContent = `×${k}`;
+
+  const g = {
+    running: false,
+    phase: 'idle', // idle | outgoing | waiting | incoming
+    anim: null, // {x0,y0,x1,y1,start,dur}
+    pending: null, // incoming hit not yet animated
+    myX: 0.5,
+    themX: 0.5,
+    ball: { x: 0.5, y: Y_ME },
+    seq: 0,
+    sent: {}, // seq -> send time
+    trail: [],
+    waitingSince: 0,
+    pingTimer: null,
+    rafId: null,
+  };
+
+  function crossingMs() {
+    const oneWay = (rtt.srtt != null ? rtt.srtt : 50) / 2;
+    return Math.max(150, Math.min(4000, oneWay * k));
+  }
+
+  function fitCanvas() {
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = W * dpr;
+    canvas.height = H * dpr;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+
+  function startGame() {
+    fitCanvas();
+    g.running = true;
+    g.phase = role === 'host' ? 'serving' : 'waiting';
+    g.waitingSince = performance.now();
+    // quick pings to measure latency before the first serve, then 1/sec
+    let n = 0;
+    const burst = setInterval(() => {
+      send({ t: 'ping', id: n, ts: performance.now() });
+      if (++n >= 5) clearInterval(burst);
+    }, 60);
+    clearInterval(g.pingTimer);
+    g.pingTimer = setInterval(() => send({ t: 'ping', id: Date.now(), ts: performance.now() }), 1000);
+    if (role === 'host') setTimeout(() => { if (g.running) hit(null, 0); }, 800);
+    cancelAnimationFrame(g.rafId);
+    g.rafId = requestAnimationFrame(frame);
+  }
+  function stopGame() {
+    g.running = false;
+    clearInterval(g.pingTimer);
+  }
+
+  function hit(ackSeq, hold) {
+    const seq = ++g.seq;
+    const to = 0.1 + Math.random() * 0.8;
+    const from = g.ball.x;
+    g.sent[seq] = performance.now();
+    send({ t: 'hit', seq, ack: ackSeq, hold, from, to });
+    g.phase = 'outgoing';
+    g.anim = { x0: from, y0: Y_ME, x1: to, y1: Y_THEM, start: performance.now(), dur: crossingMs() };
+  }
+
+  function onHit(m) {
+    const now = performance.now();
+    if (m.ack != null && g.sent[m.ack] != null) {
+      addRtt(now - g.sent[m.ack] - (m.hold || 0), 'rally');
+      delete g.sent[m.ack];
+    }
+    rtt.hits++;
+    // mirror: their left is my right
+    g.pending = { from: 1 - m.from, to: 1 - m.to, recvAt: now, seq: m.seq };
+    if (g.phase !== 'outgoing') startIncoming();
+  }
+
+  function startIncoming() {
+    const p = g.pending;
+    if (!p) return;
+    g.phase = 'incoming';
+    g.anim = { x0: p.from, y0: Y_THEM, x1: p.to, y1: Y_ME, start: performance.now(), dur: crossingMs(), seq: p.seq, recvAt: p.recvAt };
+    g.pending = null;
+  }
+
+  function frame(now) {
+    g.rafId = requestAnimationFrame(frame);
+    if (g.anim) {
+      const a = g.anim;
+      const t = Math.min(1, (now - a.start) / a.dur);
+      g.ball.x = a.x0 + (a.x1 - a.x0) * t;
+      g.ball.y = a.y0 + (a.y1 - a.y0) * t;
+      if (t >= 1) {
+        g.anim = null;
+        if (g.phase === 'outgoing') {
+          g.phase = 'waiting';
+          g.waitingSince = now;
+          if (g.pending) startIncoming();
+        } else if (g.phase === 'incoming') {
+          rtt.hits++;
+          if (g.running) hit(a.seq, now - a.recvAt);
+          else g.phase = 'idle';
+        }
+      }
+    }
+    // host watchdog: re-serve if the ball never comes back
+    if (role === 'host' && g.running && g.phase === 'waiting' && now - g.waitingSince > 6000) {
+      log('ball did not come back within 6s — re-serving', 'warn');
+      g.ball.y = Y_ME;
+      hit(null, 0);
+    }
+    // paddles track the ball's destination
+    const targetMe = g.phase === 'incoming' && g.anim ? g.anim.x1 : g.ball.y > H / 2 ? g.ball.x : g.myX;
+    const targetThem = g.phase === 'outgoing' && g.anim ? g.anim.x1 : g.ball.y < H / 2 ? g.ball.x : g.themX;
+    g.myX += (targetMe - g.myX) * 0.25;
+    g.themX += (targetThem - g.themX) * 0.25;
+    g.trail.push({ x: g.ball.x, y: g.ball.y });
+    if (g.trail.length > 10) g.trail.shift();
+    draw();
+    if (Math.floor(now / 250) !== g.lastStats) {
+      g.lastStats = Math.floor(now / 250);
+      renderStats();
+    }
+  }
+
+  function draw() {
+    ctx.clearRect(0, 0, W, H);
+    ctx.fillStyle = '#0f3d2e';
+    ctx.fillRect(0, 0, W, H);
+    ctx.strokeStyle = 'rgba(215,245,230,0.5)';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(6, 6, W - 12, H - 12);
+    ctx.setLineDash([8, 8]);
+    ctx.beginPath();
+    ctx.moveTo(6, H / 2);
+    ctx.lineTo(W - 6, H / 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    // labels
+    ctx.fillStyle = 'rgba(215,245,230,0.55)';
+    ctx.font = '12px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('other device', W / 2, Y_THEM + 26);
+    ctx.fillText('you', W / 2, Y_ME - 16);
+    ctx.font = 'bold 34px system-ui, sans-serif';
+    ctx.fillStyle = 'rgba(215,245,230,0.18)';
+    ctx.fillText(rtt.srtt != null ? `${rtt.srtt.toFixed(1)} ms` : '…', W / 2, H / 2 - 12);
+    ctx.font = '12px system-ui, sans-serif';
+    ctx.fillText(`round trip · ball ×${k} slow-mo`, W / 2, H / 2 + 22);
+    // paddles
+    ctx.fillStyle = '#f8fafc';
+    ctx.fillRect(g.themX * W - PADDLE_W / 2, Y_THEM - PADDLE_H / 2, PADDLE_W, PADDLE_H);
+    ctx.fillStyle = '#93c5fd';
+    ctx.fillRect(g.myX * W - PADDLE_W / 2, Y_ME - PADDLE_H / 2, PADDLE_W, PADDLE_H);
+    // trail + ball
+    g.trail.forEach((p, i) => {
+      ctx.fillStyle = `rgba(253,224,71,${(i + 1) / g.trail.length * 0.35})`;
+      ctx.beginPath();
+      ctx.arc(p.x * W, p.y, BALL_R * (i + 1) / g.trail.length, 0, Math.PI * 2);
+      ctx.fill();
+    });
+    ctx.fillStyle = '#fde047';
+    ctx.beginPath();
+    ctx.arc(g.ball.x * W, g.ball.y, BALL_R, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  start();
+})();

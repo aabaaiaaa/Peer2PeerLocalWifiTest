@@ -65,6 +65,13 @@ tracks and minimises it:
   about 120 B/s while paused (Chrome's connection keep-alive checks). Over a
   relay the ball is slower because RTT is higher, so traffic is lower.
 
+**Recommended relay setup**: put the TURN details only on the device with the
+least restricted network (e.g. a phone), and leave "Include TURN details in the
+QR link" unticked. The other device then reaches that relay directly, giving one
+relay hop instead of two (about half the quota and a lower RTT). Relay traffic is
+counted only on the device whose relay carries it, so the per-device totals
+don't double count. In Relay-only mode, every device needs its own TURN details.
+
 TURN details are stored only on the device (browser storage). When they arrive
 through the QR link's `#` part, the page saves them and removes them from the
 address bar. Logs show only the first 4 characters of the username and never

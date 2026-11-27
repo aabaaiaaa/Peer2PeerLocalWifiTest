@@ -4,7 +4,7 @@
 (() => {
   'use strict';
 
-  const VERSION = 'v1.3.4';
+  const VERSION = 'v1.3.5';
   const ID_PREFIX = 'p2pwt-';
 
   // ---------- URL params ----------
@@ -489,8 +489,11 @@
     }
     if ((mode === 'relay' || mode === 'auto') && customTurn && !turnServers.length) {
       items.push('TURN details are set but none are usable. The box needs turn:/turns: URLs with username and credential, or the Metered credentials API URL. The log says what failed.');
-    } else if ((mode === 'relay' || mode === 'auto') && !turnServers.length) {
-      items.push(`No TURN relay configured${mode === 'relay' ? ', so Relay mode cannot connect' : ''}. Free public relays no longer work; add your own under "Custom TURN server".`);
+    } else if ((mode === 'relay' || mode === 'auto') && !turnServers.length && !diag.selected) {
+      // only worth saying when not connected: the other device's relay may be enough
+      items.push(mode === 'relay'
+        ? 'No TURN relay configured on this device, so Relay mode cannot connect (it needs a relay on this device). Add one under "Custom TURN server", or use Auto.'
+        : 'No TURN relay configured on this device. That is fine if the other device has one; otherwise add your own under "Custom TURN server" (free public relays no longer work).');
     }
     const vpnish = localHosts.filter((c) => /private-10|private-172|cgnat/.test(classifyAddr(c.address)));
     if (vpnish.length) {
@@ -1092,6 +1095,9 @@
     const lt = sel && byId[sel.localCandidateId] && byId[sel.localCandidateId].candidateType;
     const rt = sel && byId[sel.remoteCandidateId] && byId[sel.remoteCandidateId].candidateType;
     traffic.relay = lt === 'relay' || rt === 'relay';
+    // Only the device whose OWN relay allocation carries the route counts it toward the quota;
+    // if just the other device's relay is used, it counts there (avoids double counting).
+    traffic.ownRelay = lt === 'relay';
     const oh = traffic.relay ? 36 : 28; // IPv4+UDP headers (+ TURN ChannelData header)
     const STUN = 120; // approx bytes per ICE check incl. headers
     const wireUp = bytesUp + Math.max(pktUp, tPktUp) * oh + stunUp * STUN;
@@ -1103,7 +1109,7 @@
       const dDown = Math.max(0, wireDown - traffic.wireDown);
       traffic.rateUp = dUp / dt;
       traffic.rateDown = dDown / dt;
-      if (traffic.relay) {
+      if (traffic.ownRelay) {
         traffic.sessionRelay += dUp + dDown;
         traffic.monthRelay += dUp + dDown;
         try { localStorage.setItem(monthKey(), String(Math.round(traffic.monthRelay))); } catch (e) { /* ignore */ }
@@ -1115,10 +1121,14 @@
       logTraffic('periodic');
     }
   }
+  function relayLabel() {
+    if (!traffic.relay) return 'no';
+    return traffic.ownRelay ? "YES (this device's TURN, counts toward quota)" : "YES (other device's TURN, counted there)";
+  }
   function logTraffic(why) {
     log(`traffic (${why}): app ↑${fmtBytes(traffic.appUp)} ↓${fmtBytes(traffic.appDown)}, wire≈ ↑${fmtBytes(traffic.wireUp)} ↓${fmtBytes(traffic.wireDown)}, ` +
-      `rate ↑${fmtBytes(traffic.rateUp)}/s ↓${fmtBytes(traffic.rateDown)}/s, relay=${traffic.relay ? 'YES' : 'no'}, ` +
-      `relay this session≈${fmtBytes(traffic.sessionRelay)}, relay this month (this device)≈${fmtBytes(traffic.monthRelay)}${g.paused ? ', rally paused' : ''}`);
+      `rate ↑${fmtBytes(traffic.rateUp)}/s ↓${fmtBytes(traffic.rateDown)}/s, relay=${relayLabel()}, ` +
+      `my relay this session≈${fmtBytes(traffic.sessionRelay)}, my relay this month (this device)≈${fmtBytes(traffic.monthRelay)}${g.paused ? ', rally paused' : ''}`);
   }
   function startTraffic() {
     clearInterval(traffic.timer);
@@ -1157,7 +1167,7 @@
       `max real rally: ${rtt.srtt ? (1000 / rtt.srtt).toFixed(0) + ' hits/s' : '-'}`,
       `data≈ ↑${fmtBytes(traffic.wireUp)} ↓${fmtBytes(traffic.wireDown)}`,
       `rate ↑${fmtBytes(traffic.rateUp)}/s ↓${fmtBytes(traffic.rateDown)}/s`,
-      `<span style="grid-column:1/-1">relay: ${traffic.relay ? 'YES (counts toward TURN quota)' : 'no'} · this session ≈ ${fmtBytes(traffic.sessionRelay)} · this month on this device ≈ ${fmtBytes(traffic.monthRelay)}</span>`,
+      `<span style="grid-column:1/-1">relay: ${relayLabel()} · my relay this session ≈ ${fmtBytes(traffic.sessionRelay)} · this month on this device ≈ ${fmtBytes(traffic.monthRelay)}</span>`,
       `<span style="grid-column:1/-1">route: ${route || '…'}</span>`,
     ].map((s) => (s.startsWith('<span') ? s : `<span>${s}</span>`)).join('');
   }

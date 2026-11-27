@@ -4,7 +4,7 @@
 (() => {
   'use strict';
 
-  const VERSION = 'v1.3.2';
+  const VERSION = 'v1.3.3';
   const ID_PREFIX = 'p2pwt-';
 
   // ---------- URL params ----------
@@ -226,20 +226,28 @@
   async function dohResolve(host) {
     if (dohCache[host]) return dohCache[host];
     dohCache[host] = (async () => {
-      try {
-        const ctl = new AbortController();
-        const timer = setTimeout(() => ctl.abort(), 3000);
-        const r = await fetch(`https://dns.google/resolve?name=${encodeURIComponent(host)}&type=A`, { signal: ctl.signal });
-        clearTimeout(timer);
-        const j = await r.json();
-        const ips = (j.Answer || []).filter((a) => a.type === 1).map((a) => a.data)
-          .filter((ip) => classifyAddr(ip) === 'public' && !ip.startsWith('192.0.2.'));
-        log(`DNS-over-HTTPS: ${host} -> ${ips.length ? ips.join(', ') : 'no A record'}`);
-        return ips;
-      } catch (e) {
-        log(`DNS-over-HTTPS lookup for ${host} failed: ${fmt(e)}`, 'warn');
-        return [];
+      // Cloudflare first: relay providers (e.g. metered) pick the nearest server from where the
+      // lookup comes from, and Google's DoH gave a server ~170ms further away than Cloudflare's.
+      const providers = [
+        ['Cloudflare', `https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(host)}&type=A`],
+        ['Google', `https://dns.google/resolve?name=${encodeURIComponent(host)}&type=A`],
+      ];
+      for (const [name, url] of providers) {
+        try {
+          const ctl = new AbortController();
+          const timer = setTimeout(() => ctl.abort(), 3000);
+          const r = await fetch(url, { signal: ctl.signal, headers: { accept: 'application/dns-json' } });
+          clearTimeout(timer);
+          const j = await r.json();
+          const ips = (j.Answer || []).filter((a) => a.type === 1).map((a) => a.data)
+            .filter((ip) => classifyAddr(ip) === 'public' && !ip.startsWith('192.0.2.'));
+          log(`DNS-over-HTTPS (${name}): ${host} -> ${ips.length ? ips.join(', ') : 'no A record'}`);
+          if (ips.length) return ips;
+        } catch (e) {
+          log(`DNS-over-HTTPS (${name}) lookup for ${host} failed: ${fmt(e)}`, 'warn');
+        }
       }
+      return [];
     })();
     return dohCache[host];
   }

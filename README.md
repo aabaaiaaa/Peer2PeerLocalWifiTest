@@ -11,8 +11,9 @@ There is no backend. The only outside services are:
   longer used.
 - **Google STUN** (`stun.l.google.com`), in Auto and STUN modes. It tells
   each device its public address.
-- **TURN relay**, in Auto and Relay modes. Free public relays (freestun.net and
-  Metered Open Relay) are tried on a best-effort basis, or you can add your own.
+- **TURN relay**, in Auto and Relay modes, only if you add your own under
+  "Custom TURN server". The free public relays (PeerJS's own, Metered Open
+  Relay, freestun.net) no longer work. A free metered.ca account works.
 
 ## Using it
 

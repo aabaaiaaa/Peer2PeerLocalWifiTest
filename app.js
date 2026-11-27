@@ -4,7 +4,7 @@
 (() => {
   'use strict';
 
-  const VERSION = 'v1.0.0';
+  const VERSION = 'v1.1.0';
   const ID_PREFIX = 'p2pwt-';
 
   // ---------- URL params ----------
@@ -13,7 +13,7 @@
   const MODES = {
     auto: {
       label: 'Auto',
-      desc: 'Auto: Google STUN + free public TURN relays (like most PeerJS apps). Tries direct routes first and falls back to relay.',
+      desc: 'Auto: Google STUN (+ your custom TURN relay if set). Tries direct routes first, then the relay if you have one.',
     },
     local: {
       label: 'Local only',
@@ -25,7 +25,7 @@
     },
     relay: {
       label: 'Relay only',
-      desc: 'Relay only: forces all traffic through a TURN relay server. Should work almost anywhere, but it is not direct and is slower.',
+      desc: 'Relay only: forces all traffic through your custom TURN relay (set it below; no free public relay works any more). Should work almost anywhere, but it is not direct.',
     },
   };
   const mode = MODES[params.get('mode')] ? params.get('mode') : 'auto';
@@ -101,6 +101,13 @@
     if (p[0] === 169 && p[1] === 254) return 'linklocal-169.254';
     return 'public';
   }
+  // Cloudflare WARP / Zero Trust egress ranges (104.28.0.0/14, 2a09:bac0::/29).
+  function isCloudflareWarp(a) {
+    a = String(a || '').toLowerCase();
+    if (/^2a09:bac[0-7]:/.test(a)) return true;
+    const p = a.split('.').map(Number);
+    return p.length === 4 && p[0] === 104 && p[1] >= 28 && p[1] <= 31;
+  }
   function isPrivateV4(a) {
     return /^private-|^cgnat|^linklocal/.test(classifyAddr(a));
   }
@@ -141,35 +148,25 @@
 
   // ---------- ICE config ----------
   const GOOGLE_STUN = { urls: 'stun:stun.l.google.com:19302' };
-  // NOTE: PeerJS's own TURN servers (eu-0/us-0.turn.peerjs.com) no longer resolve in DNS,
-  // so we use best-effort free public relays instead. They may be down — the logs say so.
-  // For a reliable relay, put your own (e.g. free metered.ca account) in "Custom TURN server".
-  let PUBLIC_TURN = [];
-  async function buildPublicTurn() {
-    const list = [{ urls: ['turn:freestun.net:3478', 'turn:freestun.net:3478?transport=tcp'], username: 'free', credential: 'free' }];
-    try {
-      // Metered "Open Relay" static-auth: time-limited HMAC credentials from its published secret.
-      const username = `${Math.floor(Date.now() / 1000) + 6 * 3600}:p2pwt`;
-      const key = await crypto.subtle.importKey('raw', new TextEncoder().encode('openrelayprojectsecret'), { name: 'HMAC', hash: 'SHA-1' }, false, ['sign']);
-      const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(username));
-      const credential = btoa(String.fromCharCode(...new Uint8Array(sig)));
-      list.push({ urls: ['turn:staticauth.openrelay.metered.ca:80', 'turn:staticauth.openrelay.metered.ca:443?transport=tcp'], username, credential });
-    } catch (e) {
-      log(`could not build Open Relay credentials: ${fmt(e)}`, 'warn');
-    }
-    // Local DNS (VPN, router, ISP) may not resolve the relay hostnames. Resolve them via
+  // NOTE: there is no working free public TURN relay any more:
+  //  - PeerJS's own (eu-0/us-0.turn.peerjs.com) have no DNS records,
+  //  - Metered Open Relay and freestun.net time out (tested Nov 2026, UDP + TCP).
+  // So relaying needs your own TURN details (e.g. free metered.ca account) in "Custom TURN server".
+  let turnServers = [];
+  async function buildTurn() {
+    if (!customTurn) return [];
+    const srv = { ...customTurn, urls: [].concat(customTurn.urls) };
+    // Local DNS (e.g. a VPN's DNS proxy) may not resolve the TURN hostname. Resolve it via
     // Google DNS-over-HTTPS too and add raw-IP URLs (fine for turn:, which has no TLS cert check).
-    await Promise.all(list.map(async (srv) => {
-      const extra = [];
-      for (const u of srv.urls) {
-        const m = u.match(/^(turns?):([^:?]+)(:\d+)?(\?.*)?$/);
-        if (!m || /^[\d.]+$/.test(m[2]) || m[1] === 'turns') continue;
-        const ips = await dohResolve(m[2]);
-        ips.slice(0, 1).forEach((ip) => extra.push(`${m[1]}:${ip}${m[3] || ''}${m[4] || ''}`));
-      }
-      srv.urls = srv.urls.concat(extra);
-    }));
-    return list;
+    const extra = [];
+    for (const u of srv.urls) {
+      const m = u.match(/^(turns?):([^:?]+)(:\d+)?(\?.*)?$/);
+      if (!m || /^[\d.]+$/.test(m[2]) || m[1] === 'turns') continue;
+      const ips = await dohResolve(m[2]);
+      ips.slice(0, 1).forEach((ip) => extra.push(`${m[1]}:${ip}${m[3] || ''}${m[4] || ''}`));
+    }
+    srv.urls = srv.urls.concat(extra.filter((u) => !srv.urls.includes(u)));
+    return [srv];
   }
 
   const dohCache = {};
@@ -219,9 +216,9 @@
       case 'stun':
         return { iceServers: [GOOGLE_STUN] };
       case 'relay':
-        return { iceServers: (customTurn ? [customTurn] : []).concat(PUBLIC_TURN), iceTransportPolicy: 'relay' };
+        return { iceServers: turnServers, iceTransportPolicy: 'relay' };
       default:
-        return { iceServers: [GOOGLE_STUN].concat(customTurn ? [customTurn] : [], PUBLIC_TURN) };
+        return { iceServers: [GOOGLE_STUN].concat(turnServers) };
     }
   }
   function redactConfig(cfg) {
@@ -277,13 +274,34 @@
         setStatus('connection failed', 'bad');
         dumpStats(pc, 'ice failed');
       }
-      if (pc.iceConnectionState === 'disconnected') setStatus('connection interrupted…', 'warn');
+      if (pc.iceConnectionState === 'disconnected') {
+        setStatus(diag.connected ? 'connection interrupted…' : 'routes failing…', 'warn');
+        dumpStats(pc, 'ice disconnected');
+      }
+      if (pc.iceConnectionState === 'checking' && !pc.__p2pwtPoll) {
+        // Chrome drops the list of tried routes once ICE fails, so snapshot it while checking.
+        pc.__p2pwtPoll = setInterval(() => {
+          if (['connected', 'completed', 'failed', 'closed'].includes(pc.iceConnectionState)) {
+            clearInterval(pc.__p2pwtPoll);
+            return;
+          }
+          dumpStats(pc, 'still checking', true);
+        }, 3000);
+      }
       if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
         setTimeout(() => dumpStats(pc, 'ice ' + pc.iceConnectionState), 300);
       }
       renderDiagnosis();
     });
-    pc.addEventListener('connectionstatechange', () => log(`connectionState=${pc.connectionState}`));
+    pc.addEventListener('connectionstatechange', () => {
+      log(`connectionState=${pc.connectionState}`, pc.connectionState === 'failed' ? 'warn' : 'info');
+      if (pc.connectionState === 'failed') {
+        diag.failed = true;
+        setStatus('connection failed', 'bad');
+        dumpStats(pc, 'connection failed');
+        renderDiagnosis();
+      }
+    });
   }
 
   function statCandDesc(c) {
@@ -300,7 +318,7 @@
     return s;
   }
 
-  async function dumpStats(pc, why) {
+  async function dumpStats(pc, why, quiet = false) {
     if (!pc) return;
     let stats;
     try {
@@ -321,6 +339,14 @@
       const p = pairs.find((p) => p.nominated && p.state === 'succeeded') || pairs.find((p) => p.selected);
       if (p) selectedId = p.id;
     }
+    const sig = pairs.map((p) => `${p.id}:${p.state}:${p.requestsSent}:${p.responsesReceived}`).join('|');
+    if (quiet && sig === pc.__p2pwtLastSig) return;
+    pc.__p2pwtLastSig = sig;
+    if (!pairs.length && pc.__p2pwtLastPairs) {
+      log(`--- stats (${why}): Chrome has discarded the route list; last snapshot above is the final state ---`);
+      return;
+    }
+    if (pairs.length) pc.__p2pwtLastPairs = pairs.length;
     log(`--- stats (${why}): ${pairs.length} candidate pair(s) checked ---`);
     for (const p of pairs) {
       const l = byId[p.localCandidateId];
@@ -369,6 +395,17 @@
     if (localHosts.length && localHosts.every((c) => classifyAddr(c.address) === 'mdns-hidden')) {
       items.push('This device hides its local IP behind a random ".local" name (normal for Chrome). If the other device cannot resolve it, the direct LAN route fails. Try ticking "Reveal real local IPs" on both devices.');
     }
+    if (remoteHosts.length && remoteHosts.every((c) => classifyAddr(c.address) === 'mdns-hidden')) {
+      items.push('The other device hides its local IP behind ".local" names, so this device has to resolve them over the wifi (mDNS). If the direct route fails, tick "Reveal real local IPs" on the OTHER device so its real IP is sent instead.');
+    }
+    const warpL = L.some((c) => c.type === 'srflx' && isCloudflareWarp(c.address));
+    const warpR = R.some((c) => c.type === 'srflx' && isCloudflareWarp(c.address));
+    if (warpL || warpR) {
+      items.push(`<b>${warpL ? 'This' : 'The other'} device goes out through Cloudflare WARP (VPN)</b>: its public address is a Cloudflare one. Traffic can't come back in through WARP, so the public-address route won't work; only the direct LAN route (if WARP allows local traffic) or a TURN relay can.`);
+    }
+    if ((mode === 'relay' || mode === 'auto') && !turnServers.length) {
+      items.push(`No TURN relay configured${mode === 'relay' ? ', so Relay mode cannot connect' : ''}. Free public relays no longer work; add your own under "Custom TURN server".`);
+    }
     const vpnish = localHosts.filter((c) => /private-10|private-172|cgnat/.test(classifyAddr(c.address)));
     if (vpnish.length) {
       items.push(`This device has address(es) in ${[...new Set(vpnish.map((c) => maskAddr(c.address)))].join(', ')}. On a laptop these are often a VPN or virtual adapter rather than the wifi.`);
@@ -376,7 +413,7 @@
     if ((mode === 'auto' || mode === 'stun') && L.length && (diag.iceGatheringDone || diag.failed) && !count(L, 'srflx')) {
       items.push('No public (srflx) address found: STUN got no answer. Outbound UDP may be blocked (VPN/firewall).');
     }
-    if ((mode === 'auto' || mode === 'relay') && (diag.iceGatheringDone || diag.failed) && !count(L, 'relay')) {
+    if ((mode === 'auto' || mode === 'relay') && turnServers.length && (diag.iceGatheringDone || diag.failed) && !count(L, 'relay')) {
       items.push('No relay candidate: this device could not reach the TURN server.');
     }
     // same LAN subnet?
@@ -568,7 +605,10 @@
       setStatus('no WebRTC', 'bad');
       return;
     }
-    PUBLIC_TURN = await buildPublicTurn();
+    turnServers = await buildTurn();
+    if (mode === 'relay' && !turnServers.length) {
+      log('Relay mode needs a TURN server: open "Custom TURN server" and add one (there is no working free public relay). This attempt cannot connect.', 'error');
+    }
     log(`ice config: ${fmt(redactConfig(iceConfig()))}`);
     if (reveal) {
       try {

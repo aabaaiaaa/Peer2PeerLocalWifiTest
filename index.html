@@ -54,7 +54,7 @@
       <label class="small check"><input type="checkbox" id="reveal"> Reveal real local IPs (asks for mic permission; Chrome hides local IPs otherwise)</label>
       <details>
         <summary>Custom TURN server (optional)</summary>
-        <p class="small">Used in "Auto" and "Relay" modes, before the free public relays (freestun.net, Open Relay), which may be down. A free metered.ca account gives you a reliable one.</p>
+        <p class="small">Used in "Auto" and "Relay" modes. Free public relays no longer work, so Relay mode needs this. A free metered.ca account gives you TURN details (use the turn: URLs on port 80 or 3478). Hostnames are also resolved via Google DNS-over-HTTPS in case your local DNS (e.g. a VPN) blocks them.</p>
         <input id="turn-urls" placeholder="turn:example.com:3478 (comma separated)">
         <input id="turn-user" placeholder="username">
         <input id="turn-cred" placeholder="credential" type="password">

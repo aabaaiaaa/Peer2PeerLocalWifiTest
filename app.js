@@ -4,7 +4,7 @@
 (() => {
   'use strict';
 
-  const VERSION = 'v1.1.0';
+  const VERSION = 'v1.2.0';
   const ID_PREFIX = 'p2pwt-';
 
   // ---------- URL params ----------
@@ -347,6 +347,23 @@
       return;
     }
     if (pairs.length) pc.__p2pwtLastPairs = pairs.length;
+    // Analyse: did checks to the other device's LAN address get answers? Were its .local names usable?
+    let lanSent = 0;
+    let lanResp = 0;
+    let remoteHostPaired = false;
+    for (const p of pairs) {
+      const r = byId[p.remoteCandidateId];
+      if (!r) continue;
+      if (r.candidateType === 'host') remoteHostPaired = true;
+      const ra = r.address || r.ip;
+      if (r.candidateType === 'host' && ra && isPrivateV4(ra)) {
+        lanSent += p.requestsSent || 0;
+        lanResp += p.responsesReceived || 0;
+      }
+    }
+    diag.lanNoReply = lanSent >= 20 && lanResp === 0 ? lanSent : 0;
+    diag.mdnsUnresolved = !remoteHostPaired && pairs.length > 0 &&
+      diag.remote.some((c) => c.type === 'host' && classifyAddr(c.address) === 'mdns-hidden');
     log(`--- stats (${why}): ${pairs.length} candidate pair(s) checked ---`);
     for (const p of pairs) {
       const l = byId[p.localCandidateId];
@@ -431,6 +448,12 @@
       items.push('Both devices have the same public IP (same internet connection). The public route then needs router "hairpin" support, which many home routers lack.');
     } else if (lPub.length && rPub.length) {
       items.push('The devices have different public IPs: one is likely going out via a VPN or mobile data, so they look like they are on different networks.');
+    }
+    if (diag.lanNoReply) {
+      items.push(`<b>${diag.lanNoReply} checks sent to the other device's wifi address got NO reply.</b> Something on this device is stopping LAN traffic. Usually a VPN that routes the local subnet into its tunnel. For Cloudflare WARP, run <code>warp-cli override local-network allow</code> (if your company allows it), then retry. Otherwise check the firewall.`);
+    }
+    if (diag.mdnsUnresolved) {
+      items.push('<b>This device could not resolve the other device&#39;s ".local" names</b>, so the direct LAN route was never tried from this side. Tick "Reveal real local IPs" on the other device.');
     }
     if (diag.selected) {
       const rtt = diag.selected.rtt != null ? ` (ICE RTT ${(diag.selected.rtt * 1000).toFixed(1)}ms)` : '';
@@ -758,7 +781,15 @@
     $('target-code').textContent = joinId;
     setStatus('connecting to signalling server…', 'idle');
     peer = makePeer(ID_PREFIX + 'g-' + randomId());
-    peer.on('open', () => connectTo(joinId));
+    let connectedOnce = false;
+    peer.on('open', () => {
+      if (connectedOnce) {
+        log('signalling reconnected; not starting a new connection attempt (press Retry for that)');
+        return;
+      }
+      connectedOnce = true;
+      connectTo(joinId);
+    });
     $('retry').addEventListener('click', () => location.reload());
   }
 
@@ -947,6 +978,11 @@
     sent: {}, // seq -> send time
     trail: [],
     waitingSince: 0,
+    rally: 0,
+    logHits: 6, // log the first few hits each rally
+    lastRecvAt: 0,
+    phaseTimer: null,
+    watchdogTimer: null,
     pingTimer: null,
     rafId: null,
   };
@@ -977,30 +1013,58 @@
     clearInterval(g.pingTimer);
     g.pingTimer = setInterval(() => send({ t: 'ping', id: Date.now(), ts: performance.now() }), 1000);
     if (role === 'host') setTimeout(() => { if (g.running) hit(null, 0); }, 800);
+    clearInterval(g.watchdogTimer);
+    g.watchdogTimer = setInterval(watchdog, 1000);
     cancelAnimationFrame(g.rafId);
     g.rafId = requestAnimationFrame(frame);
   }
   function stopGame() {
     g.running = false;
     clearInterval(g.pingTimer);
+    clearInterval(g.watchdogTimer);
+    clearTimeout(g.phaseTimer);
   }
 
+  // Game logic runs on timers, not requestAnimationFrame: phones pause/throttle rAF when the
+  // page is not in front, which used to stall the rally. rAF is only used for drawing.
   function hit(ackSeq, hold) {
     const seq = ++g.seq;
     const to = 0.1 + Math.random() * 0.8;
     const from = g.ball.x;
     g.sent[seq] = performance.now();
-    send({ t: 'hit', seq, ack: ackSeq, hold, from, to });
+    send({ t: 'hit', rally: g.rally, seq, ack: ackSeq, hold, from, to });
+    if (g.logHits > 0) { g.logHits--; log(`rally ${g.rally}: sent hit #${seq} (ack #${ackSeq ?? '-'}, held ${Math.round(hold || 0)}ms)`); }
     g.phase = 'outgoing';
-    g.anim = { x0: from, y0: Y_ME, x1: to, y1: Y_THEM, start: performance.now(), dur: crossingMs() };
+    const dur = crossingMs();
+    g.anim = { x0: from, y0: Y_ME, x1: to, y1: Y_THEM, start: performance.now(), dur };
+    clearTimeout(g.phaseTimer);
+    g.phaseTimer = setTimeout(outgoingDone, dur);
+  }
+
+  function outgoingDone() {
+    if (g.anim) { g.ball.x = g.anim.x1; g.ball.y = g.anim.y1; }
+    g.anim = null;
+    g.phase = 'waiting';
+    g.waitingSince = performance.now();
+    if (g.pending) startIncoming();
   }
 
   function onHit(m) {
     const now = performance.now();
+    const r = m.rally || 0;
+    if (r < g.rally) return; // stale ball from before a re-serve
+    if (r > g.rally) {
+      // other side re-served: drop whatever we were doing
+      g.rally = r;
+      g.pending = null;
+      if (g.phase === 'incoming') { clearTimeout(g.phaseTimer); g.phase = 'waiting'; }
+    }
+    g.lastRecvAt = now;
     if (m.ack != null && g.sent[m.ack] != null) {
       addRtt(now - g.sent[m.ack] - (m.hold || 0), 'rally');
       delete g.sent[m.ack];
     }
+    if (g.logHits > 0) { g.logHits--; log(`rally ${r}: got hit #${m.seq} (ack #${m.ack ?? '-'}) while ${g.phase}`); }
     rtt.hits++;
     // mirror: their left is my right
     g.pending = { from: 1 - m.from, to: 1 - m.to, recvAt: now, seq: m.seq };
@@ -1011,35 +1075,46 @@
     const p = g.pending;
     if (!p) return;
     g.phase = 'incoming';
-    g.anim = { x0: p.from, y0: Y_THEM, x1: p.to, y1: Y_ME, start: performance.now(), dur: crossingMs(), seq: p.seq, recvAt: p.recvAt };
+    const dur = crossingMs();
+    g.anim = { x0: p.from, y0: Y_THEM, x1: p.to, y1: Y_ME, start: performance.now(), dur, seq: p.seq, recvAt: p.recvAt };
     g.pending = null;
+    clearTimeout(g.phaseTimer);
+    g.phaseTimer = setTimeout(incomingDone, dur);
   }
 
-  function frame(now) {
-    g.rafId = requestAnimationFrame(frame);
-    if (g.anim) {
-      const a = g.anim;
-      const t = Math.min(1, (now - a.start) / a.dur);
-      g.ball.x = a.x0 + (a.x1 - a.x0) * t;
-      g.ball.y = a.y0 + (a.y1 - a.y0) * t;
-      if (t >= 1) {
-        g.anim = null;
-        if (g.phase === 'outgoing') {
-          g.phase = 'waiting';
-          g.waitingSince = now;
-          if (g.pending) startIncoming();
-        } else if (g.phase === 'incoming') {
-          rtt.hits++;
-          if (g.running) hit(a.seq, now - a.recvAt);
-          else g.phase = 'idle';
-        }
-      }
-    }
-    // host watchdog: re-serve if the ball never comes back
-    if (role === 'host' && g.running && g.phase === 'waiting' && now - g.waitingSince > 6000) {
-      log('ball did not come back within 6s — re-serving', 'warn');
+  function incomingDone() {
+    const a = g.anim;
+    if (!a) return;
+    g.ball.x = a.x1;
+    g.ball.y = a.y1;
+    g.anim = null;
+    rtt.hits++;
+    if (g.running) hit(a.seq, performance.now() - a.recvAt);
+    else g.phase = 'idle';
+  }
+
+  // host watchdog: re-serve (new rally id) if the ball never comes back
+  function watchdog() {
+    if (role !== 'host' || !g.running || g.phase !== 'waiting') return;
+    const waited = performance.now() - g.waitingSince;
+    if (waited > 6000) {
+      log(`ball did not come back within ${Math.round(waited)}ms — re-serving. state: rally=${g.rally} lastSent=#${g.seq} ` +
+        `lastRecv=${g.lastRecvAt ? Math.round(performance.now() - g.lastRecvAt) + 'ms ago' : 'never'} page=${document.visibilityState} srtt=${rtt.srtt?.toFixed(1)}`, 'warn');
+      g.rally++;
+      g.logHits = 4;
       g.ball.y = Y_ME;
       hit(null, 0);
+    }
+  }
+
+  function frame() {
+    g.rafId = requestAnimationFrame(frame);
+    const now = performance.now();
+    if (g.anim) {
+      const a = g.anim;
+      const t = Math.max(0, Math.min(1, (now - a.start) / a.dur));
+      g.ball.x = a.x0 + (a.x1 - a.x0) * t;
+      g.ball.y = a.y0 + (a.y1 - a.y0) * t;
     }
     // paddles track the ball's destination
     const targetMe = g.phase === 'incoming' && g.anim ? g.anim.x1 : g.ball.y > H / 2 ? g.ball.x : g.myX;

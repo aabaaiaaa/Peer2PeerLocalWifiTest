@@ -4,7 +4,7 @@
 (() => {
   'use strict';
 
-  const VERSION = 'v1.3.1';
+  const VERSION = 'v1.3.2';
   const ID_PREFIX = 'p2pwt-';
 
   // ---------- URL params ----------
@@ -189,8 +189,7 @@
     // Keep TURN usage small: one URL per transport (UDP, TCP, TLS), because every URL makes the
     // browser open its own relay allocation. For turn: URLs, swap the hostname for its IP from
     // Google DNS-over-HTTPS in case local DNS (e.g. a VPN's DNS proxy) cannot resolve it.
-    const picked = {};
-    let total = 0;
+    const cands = [];
     for (const e of entries) {
       for (const u of [].concat(e.urls)) {
         const m = String(u).trim().match(/^(turns?):([^:?]+)(:\d+)?(\?.*)?$/i);
@@ -198,20 +197,28 @@
           if (!/^stuns?:/i.test(String(u))) log(`ignoring TURN entry that is not a turn:/turns: URL: ${safeUrl(u)}`, 'warn');
           continue;
         }
-        total++;
         const kind = m[1].toLowerCase() === 'turns' ? 'tls' : /transport=tcp/i.test(m[4] || '') ? 'tcp' : 'udp';
-        if (picked[kind]) continue;
-        let url = String(u).trim();
-        if (kind !== 'tls' && !/^[\d.]+$/.test(m[2])) {
-          const ips = await dohResolve(m[2]);
-          if (ips.length) url = `${m[1]}:${ips[0]}${m[3] || ''}${m[4] || ''}`;
-        }
-        picked[kind] = { urls: [url], username: e.username, credential: e.credential };
+        // UDP to port 443 is often blocked (treated as QUIC), so prefer any other UDP port.
+        const rank = kind === 'udp' && m[3] === ':443' ? 1 : 0;
+        cands.push({ m, kind, rank, e, raw: String(u).trim() });
       }
     }
+    cands.sort((a, b) => a.rank - b.rank);
+    const picked = {};
+    for (const c of cands) {
+      if (picked[c.kind]) continue;
+      let url = c.raw;
+      if (c.kind !== 'tls' && !/^[\d.]+$/.test(c.m[2])) {
+        const ips = await dohResolve(c.m[2]);
+        if (ips.length) url = `${c.m[1]}:${ips[0]}${c.m[3] || ''}${c.m[4] || ''}`;
+      }
+      picked[c.kind] = { urls: [url], username: c.e.username, credential: c.e.credential };
+    }
     const servers = ['udp', 'tcp', 'tls'].map((x) => picked[x]).filter(Boolean);
-    if (total > servers.length) log(`TURN: using ${servers.length} URL(s), one per transport; skipped ${total - servers.length} to save relay traffic`);
+    log(`TURN: using ${servers.map((s) => s.urls[0].replace(/:[^:]+(:\d+)/, ':…$1')).join(', ') || 'nothing'}` +
+      (cands.length > servers.length ? ` (one per transport; skipped ${cands.length - servers.length} to save relay traffic)` : ''));
     if (!servers.length) log('TURN: details are set but contain no usable turn:/turns: URL (or the credentials API failed)', 'error');
+    else if (!picked.tcp && !picked.tls) log('TURN: only UDP configured. If UDP is blocked on a network, add the ?transport=tcp and turns: URLs too.', 'warn');
     return servers;
   }
 
@@ -485,7 +492,10 @@
       items.push('No public (srflx) address found: STUN got no answer. Outbound UDP may be blocked (VPN/firewall).');
     }
     if ((mode === 'auto' || mode === 'relay') && turnServers.length && (diag.iceGatheringDone || diag.failed) && !count(L, 'relay')) {
-      items.push('No relay candidate: this device could not reach the TURN server.');
+      const udpTimedOut = diag.iceErrors.some((e) => /^turn:/i.test(e.url || '') && /udp/i.test(e.url || '') && /timed out/i.test(e.text || ''));
+      const hasTcpTls = turnServers.some((s) => [].concat(s.urls).some((u) => /^turns:|transport=tcp/i.test(u)));
+      items.push('No relay candidate: this device could not reach the TURN server.' +
+        (udpTimedOut ? (hasTcpTls ? ' UDP to the relay timed out; TCP/TLS also did not work.' : ' <b>UDP to the relay timed out and no TCP/TLS URL is configured</b>: add the <code>?transport=tcp</code> and <code>turns:…:443?transport=tcp</code> URLs.') : ''));
     }
     // same LAN subnet?
     const lv4 = localHosts.filter((c) => isPrivateV4(c.address)).map((c) => subnet24(c.address));

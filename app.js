@@ -4,7 +4,7 @@
 (() => {
   'use strict';
 
-  const VERSION = 'v1.3.3';
+  const VERSION = 'v1.3.4';
   const ID_PREFIX = 'p2pwt-';
 
   // ---------- URL params ----------
@@ -215,7 +215,7 @@
       picked[c.kind] = { urls: [url], username: c.e.username, credential: c.e.credential };
     }
     const servers = ['udp', 'tcp', 'tls'].map((x) => picked[x]).filter(Boolean);
-    log(`TURN: using ${servers.map((s) => s.urls[0].replace(/:[^:]+(:\d+)/, ':…$1')).join(', ') || 'nothing'}` +
+    log(`TURN: using ${servers.map((s) => s.urls[0]).join(', ') || 'nothing'}` +
       (cands.length > servers.length ? ` (one per transport; skipped ${cands.length - servers.length} to save relay traffic)` : ''));
     if (!servers.length) log('TURN: details are set but contain no usable turn:/turns: URL (or the credentials API failed)', 'error');
     else if (!picked.tcp && !picked.tls) log('TURN: only UDP configured. If UDP is blocked on a network, add the ?transport=tcp and turns: URLs too.', 'warn');
